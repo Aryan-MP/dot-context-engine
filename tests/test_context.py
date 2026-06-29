@@ -50,6 +50,44 @@ def test_formats(daemon):
     assert all("score" in chunk for chunk in raw["chunks"])
 
 
+def test_active_plan_injected_in_full(daemon):
+    """A handoff plan is always retrieved and rendered verbatim, never clipped."""
+    daemon.full_sync()
+    plan = (
+        "# Plan: auth refactor\n\n"
+        "- [x] Add /handoff endpoint\n"
+        "- [ ] Wire MCP tool to the daemon\n"
+        "- [ ] Have Copilot read the plan back"
+    )
+    daemon.store.add_memory(plan, kind="plan")
+
+    # Even on an unrelated query, the active plan is present (not similarity-gated).
+    context = daemon.assembler.assemble("something totally unrelated to the plan")
+    assert len(context.plans) == 1
+    assert context.plans[0].content == plan  # stored + retrieved verbatim
+
+    # Rendered in full across formats (multi-line, not a one-line summary).
+    claude_out = format_context(context, "claude")
+    assert "<active_plan" in claude_out
+    assert "Wire MCP tool to the daemon" in claude_out
+
+    markdown_out = format_context(context, "markdown")
+    assert "### Active plan" in markdown_out
+    assert "Have Copilot read the plan back" in markdown_out
+
+    assert context_to_dict(context)["plans"][0]["content"] == plan
+
+
+def test_new_plan_supersedes_previous(daemon):
+    """Only the latest plan stays active; prior plans are archived."""
+    daemon.store.add_memory("first plan", kind="plan")
+    daemon.store.add_memory("second plan", kind="plan")
+    active = daemon.store.list_memories(kind="plan")
+    assert len(active) == 1
+    assert active[0].content == "second plan"
+    assert daemon.store.latest_plan().content == "second plan"
+
+
 def test_profiles(daemon):
     daemon.full_sync()
     quick = daemon.assembler.assemble("payments", profile="quick-assist")

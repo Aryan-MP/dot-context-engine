@@ -10,10 +10,25 @@ directory, CLAUDE.md, or .mcp.json - force with `--claude`):
 - an **MCP server** registered in `.mcp.json` (`dot mcp` on stdio), giving
   Claude native tools: `dot_context` (retrieve ranked context),
   `dot_remember` (record a decision, optionally `share: true` for the team),
-  and `dot_status`
+  `dot_handoff` (hand a plan to another tool), and `dot_status`. When a daemon
+  is running, these tools read and write *through* it, so anything recorded is
+  visible to every other tool instantly — no restart
 - a **CLAUDE.md section** telling Claude how to query Dot's REST API
 - a **SessionStart hook** in `.claude/settings.json` that injects assembled
   context when a session begins
+- a **PostToolUse hook** on `TodoWrite` that records Claude's live plan as the
+  active handoff plan automatically — see [Hooks](hooks.md)
+
+### Cross-tool handoff
+
+Plan in Claude Code, build in another tool, without re-explaining:
+
+1. Claude plans (its `TodoWrite` list, or an explicit `dot_handoff`). The plan
+   lands in Dot as `kind="plan"` — stored verbatim, durable, superseding the
+   previous plan.
+2. Switch to Copilot (`#dotContext`), a terminal agent, or a fresh session.
+   `GET /context` returns the active plan **in full** at the top of the context.
+3. Build from it. The receiving tool never needed the original conversation.
 
 Manual usage inside any session:
 

@@ -74,6 +74,29 @@ TOOLS = [
         },
     },
     {
+        "name": "dot_handoff",
+        "description": (
+            "Hand off a plan to Dot so another tool (Copilot, a terminal agent, "
+            "a fresh session) can pick it up and build from it without you "
+            "re-explaining. Stores the plan verbatim and durably — use this when "
+            "planning is done and execution moves to a different tool."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "plan": {
+                    "type": "string",
+                    "description": "The full plan to hand off, verbatim (steps, order, rationale)",
+                },
+                "label": {
+                    "type": "string",
+                    "description": "Optional short title for the plan, e.g. 'auth refactor'",
+                },
+            },
+            "required": ["plan"],
+        },
+    },
+    {
         "name": "dot_status",
         "description": "What Dot knows about this project: files indexed, chunks, memories.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -82,7 +105,14 @@ TOOLS = [
 
 
 class McpServer:
-    """One project-scoped MCP session. Lazily builds the store on first use."""
+    """One project-scoped MCP session.
+
+    Reads and writes go *through the running daemon* when one is serving this
+    project, so a memory recorded here is instantly visible to every other tool
+    (VS Code/Copilot, another terminal) — no daemon restart, and no second
+    process touching the same ChromaDB index. Only when no daemon is up does it
+    fall back to opening the on-disk store directly (the original behaviour).
+    """
 
     def __init__(self, project_root: str) -> None:
         self.project_root = project_root
@@ -90,44 +120,131 @@ class McpServer:
         self._store = None
         self._config = None
 
-    def _ensure_loaded(self):
-        if self._store is None:
+    def _load_config(self):
+        if self._config is None:
             from pathlib import Path
 
             from dot.config import ProjectConfig
+
+            self._config = ProjectConfig.load(Path(self.project_root))
+        return self._config
+
+    def _ensure_loaded(self):
+        if self._store is None:
             from dot.context.assembler import ContextAssembler
             from dot.memory.store import Store
 
-            self._config = ProjectConfig.load(Path(self.project_root))
-            self._store = Store(self._config)
-            self._assembler = ContextAssembler(self._store, self._config)
+            config = self._load_config()
+            self._store = Store(config)
+            self._assembler = ContextAssembler(self._store, config)
         return self._store, self._assembler, self._config
+
+    def _daemon_base(self) -> str | None:
+        """Base URL of a daemon serving this project, or None if none is up."""
+        from dot.daemon import is_running, read_pid_file
+
+        config = self._load_config()
+        if not is_running(config):
+            return None
+        info = read_pid_file(config)
+        if info is None:
+            return None
+        _pid, port = info
+        return f"http://{config.api_host}:{port}"
 
     # ---- tool implementations ----
 
     def tool_dot_context(self, args: dict) -> str:
+        query = args.get("query", "")
+        file = args.get("file")
+
+        base = self._daemon_base()
+        if base is not None:
+            import httpx
+
+            params = {"query": query, "fmt": "markdown"}
+            if file:
+                params["file"] = file
+            try:
+                response = httpx.get(f"{base}/context", params=params, timeout=8.0)
+                if response.status_code == 200 and response.text.strip():
+                    return response.text
+            except Exception:  # noqa: BLE001 -- fall back to the local store
+                logger.warning("daemon /context failed; using local store", exc_info=True)
+
         from dot.context.formatter import format_context
 
         _store, assembler, _config = self._ensure_loaded()
-        context = assembler.assemble(
-            query=args.get("query", ""), current_file=args.get("file")
-        )
+        context = assembler.assemble(query=query, current_file=file)
         if context.is_empty:
             return "Dot has no indexed context for this query yet. Run `dot sync` first."
         return format_context(context, "markdown")
 
     def tool_dot_remember(self, args: dict) -> str:
-        store, _assembler, config = self._ensure_loaded()
         content = args.get("content", "").strip()
         if len(content) < 3:
             return "Nothing recorded: content too short."
-        memory = store.add_memory(
-            content=content,
-            kind=args.get("kind", "decision"),
-            source="claude-code",
+        return self._record(content, kind=args.get("kind", "decision"), share=bool(args.get("share")))
+
+    def tool_dot_handoff(self, args: dict) -> str:
+        plan = args.get("plan", "").strip()
+        if len(plan) < 3:
+            return "Nothing handed off: plan is empty."
+        label = args.get("label", "").strip()
+        content = f"# Plan: {label}\n\n{plan}" if label else plan
+        message = self._record(content, kind="plan", share=False)
+        return (
+            message
+            + " Another tool can pick it up via dot_context (or `GET /context`) "
+            "without you re-explaining."
         )
+
+    def _record(self, content: str, kind: str, share: bool) -> str:
+        """Persist a memory through the daemon if up, else the local store.
+
+        Writes only fall back to the local store when the daemon is genuinely
+        *unreachable* (connection refused/timed out). A slow response is left
+        to the daemon — retrying locally would double-write, since the request
+        may already have landed server-side, and would also open a second
+        ChromaDB client against the live index.
+        """
+        base = self._daemon_base()
+        if base is not None:
+            import httpx
+
+            try:
+                # Generous timeout: the daemon may be loading its embedding
+                # model on the first write after start.
+                response = httpx.post(
+                    f"{base}/memory",
+                    json={"content": content, "kind": kind, "source": "claude-code", "share": share},
+                    timeout=60.0,
+                )
+                if response.status_code in (200, 201):
+                    data = response.json()
+                    message = f"Recorded {data.get('kind', kind)} {data.get('id', '')[:8]}."
+                    if data.get("shared"):
+                        message += " Shared via dot-memories.jsonl (commit it to publish to the team)."
+                    return message
+                logger.warning("daemon POST /memory returned %s", response.status_code)
+                return (
+                    f"Dot's daemon returned an error ({response.status_code}); nothing recorded. "
+                    "Check `dot status`."
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                logger.info("daemon unreachable; recording to local store")
+                # Daemon never received the request — safe to write locally.
+            except httpx.HTTPError:
+                logger.warning("daemon POST /memory failed mid-flight", exc_info=True)
+                return (
+                    "Sent it to Dot, but the daemon was slow to confirm. It most likely "
+                    "landed — verify with `dot memory list`. Not re-recorded, to avoid a duplicate."
+                )
+
+        store, _assembler, config = self._ensure_loaded()
+        memory = store.add_memory(content=content, kind=kind, source="claude-code")
         message = f"Recorded {memory.kind} {memory.memory_id[:8]}."
-        if args.get("share"):
+        if share:
             from dot.memory.shared import export_memory
 
             if export_memory(config, memory):
@@ -135,9 +252,19 @@ class McpServer:
         return message
 
     def tool_dot_status(self, _args: dict) -> str:
+        base = self._daemon_base()
+        if base is not None:
+            import httpx
+
+            try:
+                response = httpx.get(f"{base}/status", timeout=8.0)
+                if response.status_code == 200:
+                    return json.dumps(response.json(), indent=2)
+            except Exception:  # noqa: BLE001 -- fall back to the local store
+                logger.warning("daemon /status failed; using local store", exc_info=True)
+
         store, _assembler, _config = self._ensure_loaded()
-        stats = store.stats()
-        return json.dumps(stats, indent=2)
+        return json.dumps(store.stats(), indent=2)
 
     # ---- protocol plumbing ----
 

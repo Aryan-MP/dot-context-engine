@@ -13,7 +13,7 @@ Implements the canonical algorithm:
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from dot.config import ProjectConfig
 from dot.context.ranker import ScoredChunk, rank_and_deduplicate
@@ -35,10 +35,14 @@ class AssembledContext:
     tokens_used: int
     assembly_ms: float
     profile: str = "default"
+    # The active handoff plan (kind="plan"), kept separate from one-line
+    # decisions so it can be rendered in full — it's the payload another tool
+    # builds from.
+    plans: list[Memory] = field(default_factory=list)
 
     @property
     def is_empty(self) -> bool:
-        return not self.chunks and not self.decisions
+        return not self.chunks and not self.decisions and not self.plans
 
 
 @dataclass
@@ -89,10 +93,16 @@ class ContextAssembler:
         own = self.store.get_chunks_for_file(current_file) if current_file else []
         # 3. recently modified chunks
         recent = self.store.get_recent_chunks(hours=24, n=10)
-        # 4. relevant decisions/memories
+        # 4. relevant decisions/memories (plans are handled separately so an
+        #    old completed plan doesn't crowd out fresh decisions, and so the
+        #    active plan is always present, not just when it ranks highly)
         decisions = (
-            self.store.query_memories(effective_query, n=5) if prof.include_decisions else []
+            [m for m in self.store.query_memories(effective_query, n=5) if m.kind != "plan"]
+            if prof.include_decisions
+            else []
         )
+        plan = self.store.latest_plan() if prof.include_decisions else None
+        plans = [plan] if plan else []
 
         # 5. score and deduplicate
         scored = rank_and_deduplicate(
@@ -102,13 +112,14 @@ class ContextAssembler:
         )
 
         # 6. fill token budget greedily from top scores
-        chunks, decisions, tokens_used = _fill_budget(scored, decisions, budget)
+        chunks, plans, decisions, tokens_used = _fill_budget(scored, plans, decisions, budget)
 
         return AssembledContext(
             query=query,
             current_file=current_file,
             chunks=chunks,
             decisions=decisions,
+            plans=plans,
             token_budget=budget,
             tokens_used=tokens_used,
             assembly_ms=(time.perf_counter() - started) * 1000,
@@ -116,12 +127,31 @@ class ContextAssembler:
         )
 
 
+# Cap so a plan can't swallow the whole budget and starve out code context,
+# while still guaranteeing the latest plan is always included in full.
+PLAN_BUDGET_FRACTION = 0.5
+
+
 def _fill_budget(
     scored: list[ScoredChunk],
+    plans: list[Memory],
     decisions: list[Memory],
     token_budget: int,
-) -> tuple[list[ScoredChunk], list[Memory], int]:
-    decision_budget = int(token_budget * DECISION_BUDGET_FRACTION)
+) -> tuple[list[ScoredChunk], list[Memory], list[Memory], int]:
+    # Plans first and in full: the latest plan is always kept (it's the handoff
+    # payload), additional plans only while under the cap.
+    plan_cap = int(token_budget * PLAN_BUDGET_FRACTION)
+    kept_plans: list[Memory] = []
+    plan_tokens = 0
+    for memory in plans:
+        cost = estimate_tokens(memory.content) + 10
+        if kept_plans and plan_tokens + cost > plan_cap:
+            break
+        kept_plans.append(memory)
+        plan_tokens += cost
+
+    remaining = max(0, token_budget - plan_tokens)
+    decision_budget = int(remaining * DECISION_BUDGET_FRACTION)
     kept_decisions: list[Memory] = []
     decision_tokens = 0
     for memory in decisions:
@@ -131,7 +161,7 @@ def _fill_budget(
         kept_decisions.append(memory)
         decision_tokens += cost
 
-    chunk_budget = token_budget - decision_tokens
+    chunk_budget = remaining - decision_tokens
     kept_chunks: list[ScoredChunk] = []
     chunk_tokens = 0
     for item in scored:
@@ -141,4 +171,4 @@ def _fill_budget(
         kept_chunks.append(item)
         chunk_tokens += cost
 
-    return kept_chunks, kept_decisions, chunk_tokens + decision_tokens
+    return kept_chunks, kept_plans, kept_decisions, plan_tokens + decision_tokens + chunk_tokens

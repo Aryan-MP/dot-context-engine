@@ -405,6 +405,60 @@ def mcp(
     serve(config.project_root)
 
 
+@app.command("hook-todo", hidden=True)
+def hook_todo(
+    project: Path | None = typer.Option(None, "--project", help="Project root"),
+) -> None:
+    """PostToolUse(TodoWrite) hook: record the live todo list as the active plan.
+
+    Reads Claude Code's hook payload (JSON) on stdin. Best-effort and
+    non-blocking: with no daemon up, no todos, or no Dot project, it exits
+    quietly without touching anything — so it never slows Claude down.
+    """
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        return
+    todos = (payload.get("tool_input") or {}).get("todos") or []
+    if not todos:
+        return
+
+    mark = {"completed": "x", "in_progress": "»", "pending": " "}
+    lines = []
+    for todo in todos:
+        text = (todo.get("content") or todo.get("activeForm") or "").strip()
+        if text:
+            lines.append(f"- [{mark.get(todo.get('status', 'pending'), ' ')}] {text}")
+    if not lines:
+        return
+    content = "# Plan (live, from Claude Code)\n\n" + "\n".join(lines)
+
+    root = project or find_project_root()
+    if root is None:
+        return
+    config = ProjectConfig.load(Path(root))
+    if not config.dot_dir.exists():
+        return
+
+    # Record only through a running daemon (warm embedder, single writer) so the
+    # hook stays fast. If nothing's up, skip — manual handoff still covers it.
+    from dot.daemon import read_pid_file
+
+    info = read_pid_file(config)
+    port = info[1] if info else config.api_port
+    import httpx
+
+    try:
+        httpx.post(
+            f"http://{config.api_host}:{port}/memory",
+            json={"content": content, "kind": "plan", "source": "claude-code-todo"},
+            timeout=5.0,
+        )
+    except Exception:  # noqa: BLE001 -- a hook must never break the tool that calls it
+        pass
+
+
 @app.command()
 def dashboard() -> None:
     """Open the web dashboard."""
@@ -615,6 +669,15 @@ def daemon_start(
             pass
         console.print(f"\nFull log: {log_path}. Try [bold]dot doctor[/bold] to diagnose.")
         raise typer.Exit(1)
+
+    if process.poll() is not None and process.returncode == 0:
+        # The child exited cleanly without staying up: a daemon for this
+        # project was already listening, so it declined to start a duplicate.
+        console.print(
+            "[yellow]daemon already running for this project[/yellow] — "
+            "[bold]dot status[/bold] shows the port"
+        )
+        return
 
     console.print(
         f"[green]✓[/green] daemon started (pid {process.pid}) — logs at {log_path}\n"

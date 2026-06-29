@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 class MemoryIn(BaseModel):
     content: str = Field(min_length=3)
-    kind: Literal["decision", "rejected", "action_item", "note", "conversation"] = "note"
+    kind: Literal["decision", "rejected", "action_item", "note", "conversation", "plan"] = "note"
     source: str = "api"
     file_path: str = ""
     tags: list[str] = []

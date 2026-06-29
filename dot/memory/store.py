@@ -25,6 +25,7 @@ from sqlalchemy import (
     delete,
     func,
     select,
+    update,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -81,7 +82,7 @@ class MemoryRecord(Base):
     __tablename__ = "memories"
 
     memory_id: Mapped[str] = mapped_column(String(36), primary_key=True)
-    kind: Mapped[str] = mapped_column(String(32), index=True)  # decision | action_item | rejected | note | conversation
+    kind: Mapped[str] = mapped_column(String(32), index=True)  # decision | action_item | rejected | note | conversation | plan
     content: Mapped[str] = mapped_column(Text)
     source: Mapped[str] = mapped_column(String, default="")  # git:<sha> | conversation | manual | comment
     file_path: Mapped[str] = mapped_column(String, default="", index=True)
@@ -448,11 +449,25 @@ class Store:
             created_at=created_at or datetime.now(UTC),
         )
         with self.session() as session:
+            # A new plan supersedes prior ones: archive existing active plans so
+            # exactly one handoff plan is live at a time. (Archived rows stay in
+            # history and are filtered out of retrieval by `archived == 0`.)
+            if kind == "plan":
+                session.execute(
+                    update(MemoryRecord)
+                    .where(MemoryRecord.kind == "plan", MemoryRecord.archived == 0)
+                    .values(archived=1)
+                )
             session.merge(record)
             session.commit()
         if self._chroma:
             self._chroma.upsert("memories", [memory_id], [embedding])
         return Memory.from_record(record, self.config.memory_half_life_days)
+
+    def latest_plan(self) -> Memory | None:
+        """The single active handoff plan, if any (latest, not archived)."""
+        plans = self.list_memories(kind="plan", limit=1)
+        return plans[0] if plans else None
 
     def query_memories(self, query: str, n: int = 5) -> list[Memory]:
         embedding = self.embedder.embed_one(query)
@@ -536,11 +551,18 @@ class Store:
         return removed
 
     def prune_decayed(self) -> int:
-        """Archive memories whose decayed weight fell below the threshold."""
+        """Archive memories whose decayed weight fell below the threshold.
+
+        Plans are exempt: a handoff plan must survive until it's explicitly
+        replaced or deleted, even if it sits unused while one tool builds from
+        it. Everything else decays normally.
+        """
         archived = 0
         with self.session() as session:
             records = session.scalars(
-                select(MemoryRecord).where(MemoryRecord.archived == 0)
+                select(MemoryRecord)
+                .where(MemoryRecord.archived == 0)
+                .where(MemoryRecord.kind != "plan")
             ).all()
             for record in records:
                 weight = decayed_weight(

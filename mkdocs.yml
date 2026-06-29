@@ -48,6 +48,7 @@ nav:
   - Internals: internals.md
   - Architecture overview: architecture.md
   - Integrations: integrations.md
+  - Hooks: hooks.md
 
 markdown_extensions:
   - admonition

@@ -216,7 +216,13 @@ class Daemon:
         from dot.api import create_app
 
         host = host or self.config.api_host or DEFAULT_HOST
-        port = resolve_port(self.config, host, port or self.config.api_port or DEFAULT_PORT)
+        try:
+            port = resolve_port(self.config, host, port or self.config.api_port or DEFAULT_PORT)
+        except DaemonAlreadyRunning as exc:
+            logger.info("daemon already running for %s on port %d; not starting a duplicate",
+                        self.config.project_root, exc.port)
+            print(f"daemon already running for this project on port {exc.port}")
+            return
 
         write_pid_file(self.config, os.getpid(), port)
         logger.info("dot daemon starting for %s", self.config.project_root)
@@ -260,9 +266,38 @@ class Daemon:
 
 # ----------------------------------------------------------------------
 # Port resolution — every project gets its own daemon; when the preferred
-# port is taken (another project's daemon), walk up to the next free one
-# and persist it so the CLI, hooks, and integrations all agree.
+# port is taken by *another* project, walk up to the next free one and
+# persist it so the CLI, hooks, and integrations all agree. But if a port
+# is already serving *this* project, that's a duplicate start: abort rather
+# than spawn an orphan on a new port (the cause of stale daemons piling up).
 # ----------------------------------------------------------------------
+class DaemonAlreadyRunning(RuntimeError):
+    """Raised when a daemon for this project is already listening."""
+
+    def __init__(self, port: int) -> None:
+        self.port = port
+        super().__init__(f"daemon already running for this project on port {port}")
+
+
+def _same_project(a: str, b: str) -> bool:
+    """Compare project roots tolerant of OS casing and separator style."""
+    norm = lambda p: p.replace("\\", "/").rstrip("/").lower()  # noqa: E731
+    return norm(a) == norm(b)
+
+
+def _daemon_project_root(host: str, port: int, timeout: float = 1.0) -> str | None:
+    """The project_root a daemon on this port serves, or None if not a daemon."""
+    import httpx
+
+    try:
+        response = httpx.get(f"http://{host}:{port}/status", timeout=timeout)
+        if response.status_code == 200:
+            return response.json().get("project_root")
+    except Exception:  # noqa: BLE001 -- any failure means "not our daemon"
+        return None
+    return None
+
+
 def _port_free(host: str, port: int) -> bool:
     import socket
 
@@ -284,6 +319,12 @@ def resolve_port(config: ProjectConfig, host: str, preferred: int, attempts: int
                 config.save()
                 logger.info("port %d busy; using %d (saved to config)", preferred, candidate)
             return candidate
+        # Busy. If it's our own project's daemon, this is a duplicate start —
+        # don't orphan it by walking to a fresh port.
+        served = _daemon_project_root(host, candidate)
+        if served and _same_project(served, config.project_root):
+            raise DaemonAlreadyRunning(candidate)
+        # Otherwise it's another project's daemon (or unrelated) — keep walking.
     raise RuntimeError(f"no free port in {preferred}-{preferred + attempts}")
 
 
