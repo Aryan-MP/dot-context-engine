@@ -203,18 +203,28 @@ def create_app(daemon: Daemon) -> FastAPI:
         captured = daemon.decisions.mine_git(max_count=5)
         return {"decisions_captured": captured}
 
-    # Serve the built dashboard at /ui when present.
-    dist = Path(__file__).resolve().parent.parent / "dashboard" / "dist"
+    # Serve the built dashboard at /ui: packaged copy first (pip installs),
+    # then a repo-local dev build.
+    package_dist = Path(__file__).resolve().parent / "dashboard_dist"
+    repo_dist = Path(__file__).resolve().parent.parent / "dashboard" / "dist"
+    dist = package_dist if package_dist.is_dir() else repo_dist
     if dist.is_dir():
         from fastapi.staticfiles import StaticFiles
 
         app.mount("/ui", StaticFiles(directory=str(dist), html=True), name="dashboard")
     else:
+        from fastapi.responses import HTMLResponse
 
-        @app.get("/ui")
-        def ui_placeholder() -> dict:
-            return {
-                "message": "dashboard not built — run `npm install && npm run build` in dashboard/",
-            }
+        @app.get("/ui", response_class=HTMLResponse)
+        def ui_placeholder() -> str:
+            return (
+                "<!doctype html><title>Dot dashboard</title>"
+                "<body style='font-family:system-ui;max-width:34rem;margin:4rem auto'>"
+                "<h2>Dashboard not bundled in this build</h2>"
+                "<p>This install of Dot was packaged without the web dashboard. "
+                "The daemon itself is running fine.</p>"
+                "<p>From a source checkout: <code>cd dashboard && npm install && "
+                "npm run build</code>, then restart the daemon.</p></body>"
+            )
 
     return app

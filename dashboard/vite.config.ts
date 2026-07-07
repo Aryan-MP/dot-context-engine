@@ -6,6 +6,12 @@ import { defineConfig } from "vite";
 // to the local daemon so the dashboard works on the vite dev server too.
 export default defineConfig({
   base: "/ui/",
+  // Build straight into the Python package so the wheel ships the dashboard
+  // and `dot dashboard` works for pip installs.
+  build: {
+    outDir: "../dot/dashboard_dist",
+    emptyOutDir: true,
+  },
   plugins: [react(), tailwindcss()],
   server: {
     proxy: {

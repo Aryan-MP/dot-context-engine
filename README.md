@@ -91,7 +91,7 @@ Three layers make up the brain:
 
 ```bash
 cd your-project
-dot init                          # index the project, wire up git + Claude Code hooks
+dot init                          # index the project; wires git hooks + Claude Code (when detected)
 dot daemon start                  # keep watching in the background
 
 dot ask "how does auth middleware work?"
@@ -115,6 +115,9 @@ dot memory list                    # your decision is captured
 If `dot ask` returns the right files and `dot memory list` shows your decision,
 the core loop works. Now prove the *shared* part below.
 
+Anything off? `dot doctor` checks Python, the ML stack, the port, git, and the
+daemon, and tells you exactly what to fix.
+
 ## One brain, every agent
 
 The point of Dot is that what *one* agent learns, *every* agent knows. Teach it once:
@@ -134,9 +137,9 @@ curl 'http://127.0.0.1:7337/context?query=how%20do%20we%20dedup%20jobs&fmt=raw'
 No re-explaining. No copy-pasting context between tools. The memory outlives the session
 and crosses the tool boundary, which is the whole idea.
 
-## See it in action
+## What it looks like
 
-![Dot CLI workflow demo](docs/assets/screenshots/demo.gif)
+*(illustrations - run the Quick start above to see the real thing in under a minute)*
 
 | `dot status` | `dot dashboard` | VS Code extension |
 |---|---|---|
@@ -153,12 +156,17 @@ Prerequisites from zero: [docs/foundations.md](docs/foundations.md)
 | command | what it does |
 |---|---|
 | `dot init` | initialize Dot in a project (+ git hook, CLAUDE.md, Claude Code hook) |
+| `dot doctor` | diagnose your setup - Python, ML stack, port, git, daemon health |
 | `dot status` | what Dot knows about the current project |
 | `dot ask "…"` | query your codebase in natural language |
 | `dot inject [query]` | print assembled context - pipe it anywhere |
 | `dot memory list/add/export/delete` | browse and manage captured decisions |
+| `dot memory share/pull` | share memories with your team via a committed file |
+| `dot capture` | scan Claude Code transcripts for decisions (opt-in) |
+| `dot import [file]` | import exported or team-shared memories |
 | `dot sync` | force re-index |
 | `dot forget "pattern"` | remove memories matching a pattern |
+| `dot mcp` | run the MCP server (Claude Code wires this automatically) |
 | `dot dashboard` | open the web UI |
 | `dot daemon run/start/stop/install-service` | control the daemon (launchd/systemd) |
 

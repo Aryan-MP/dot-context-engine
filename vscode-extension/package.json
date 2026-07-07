@@ -88,6 +88,11 @@
     "configuration": {
       "title": "Dot",
       "properties": {
+        "dot.executablePath": {
+          "type": "string",
+          "default": "",
+          "description": "Full path to the dot executable. Leave empty to use `dot` from PATH. Set this when Dot is installed in a virtualenv or via pipx and VS Code can't find it."
+        },
         "dot.apiUrl": {
           "type": "string",
           "default": "http://127.0.0.1:7337",

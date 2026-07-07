@@ -105,18 +105,25 @@ class Daemon:
             if written:
                 logger.info("indexed %s (%d chunks)", path, written)
 
-    def full_sync(self, force: bool = False) -> dict:
-        """Re-index the whole project, re-mine git, import shared memories."""
+    def full_sync(self, force: bool = False, on_progress=None) -> dict:
+        """Re-index the whole project, re-mine git, import shared memories.
+
+        ``on_progress(done, total, path)`` is called after each file when given,
+        so foreground callers (dot init/sync) can render a progress bar.
+        """
         files = walk_project(self.config)
         chunks_written = 0
         files_touched = 0
-        for path in files:
+        for done, path in enumerate(files, start=1):
             try:
                 written = self.index_file(path, force=force)
             except Exception:
                 logger.exception("failed indexing %s", path)
                 self._stats["errors"] += 1
                 continue
+            finally:
+                if on_progress is not None:
+                    on_progress(done, len(files), path)
             if written:
                 files_touched += 1
                 chunks_written += written

@@ -37,6 +37,15 @@ daemon_app = typer.Typer(help="Control the background daemon.", no_args_is_help=
 app.add_typer(memory_app, name="memory")
 app.add_typer(daemon_app, name="daemon")
 
+# Piped/redirected output on Windows defaults to a legacy codepage (cp1252)
+# that can't encode ✓/✗ — degrade unsupported characters instead of crashing.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(errors="replace")
+        except (ValueError, OSError):
+            pass
+
 console = Console()
 
 
@@ -75,8 +84,24 @@ def _local_daemon(config: ProjectConfig):
     return Daemon(config)
 
 
+def _print_version(value: bool) -> None:
+    if value:
+        console.print(f"dot {__version__}")
+        raise typer.Exit()
+
+
 @app.callback()
-def main(verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
+def main(
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_print_version,
+        is_eager=True,
+        help="Print the Dot version and exit.",
+    ),
+) -> None:
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.WARNING,
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
@@ -114,11 +139,59 @@ def doctor(
         raise typer.Exit(1)
 
 
+def _sync_with_progress(daemon, force: bool = False) -> dict:
+    """Run a foreground full_sync with a rich progress bar."""
+    from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
+
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        console=console,
+        transient=True,
+    ) as progress:
+        task = progress.add_task("indexing…", total=None)
+
+        def _tick(done: int, total: int, path: Path) -> None:
+            progress.update(task, total=total, completed=done, description=f"indexing {path.name}")
+
+        return daemon.full_sync(force=force, on_progress=_tick)
+
+
 def _detect_claude(root: Path) -> bool:
-    """Only wire Claude Code if there's evidence it's used in this project."""
-    return (root / ".claude").is_dir() or (root / "CLAUDE.md").exists() or (
-        root / ".mcp.json"
-    ).exists()
+    """Wire Claude Code if the project shows evidence of it, or the CLI is installed."""
+    import shutil
+
+    return (
+        (root / ".claude").is_dir()
+        or (root / "CLAUDE.md").exists()
+        or (root / ".mcp.json").exists()
+        or shutil.which("claude") is not None
+    )
+
+
+def _embedder_degraded() -> bool:
+    """True when the ML stack is missing and Dot falls back to the hashing embedder."""
+    try:
+        import sentence_transformers  # noqa: F401
+
+        return False
+    except ImportError:
+        return True
+
+
+_DEGRADED_MSG = (
+    "semantic search is degraded — no ML stack, using a keyword-hash embedder. "
+    'Fix: pip install "dot-context[ml]"'
+)
+
+
+def _warn_if_degraded_embedder() -> None:
+    # stderr so the warning never pollutes piped output (dot ask/inject)
+    if _embedder_degraded():
+        from rich.markup import escape
+
+        Console(stderr=True).print(f"[yellow]![/yellow] {escape(_DEGRADED_MSG)}")
 
 
 def _ensure_gitignored(root: Path) -> bool:
@@ -175,10 +248,12 @@ def init(
             "decisions will be captured locally (opt-in, ~/.claude only, no network)"
         )
 
+    hook_installed = False
     if git_hook:
         from dot.integrations.git import GitIntegration
 
-        if GitIntegration(str(root)).install_post_commit_hook():
+        hook_installed = GitIntegration(str(root)).install_post_commit_hook()
+        if hook_installed:
             console.print("[green]✓[/green] installed git post-commit hook")
     if use_claude:
         from dot.integrations import claude as claude_integration
@@ -187,13 +262,15 @@ def init(
             console.print(f"[green]✓[/green] {action}")
     elif claude is None:
         console.print(
-            "[dim]Claude Code not detected — skipped CLAUDE.md. Use --claude to force.[/dim]"
+            "[yellow]![/yellow] Claude Code not detected (no .claude/, CLAUDE.md, .mcp.json, "
+            "or `claude` on PATH) — run `dot init --claude` to wire it up."
         )
 
     if sync_now:
-        console.print("indexing project (first run downloads the embedding model)…")
+        if not _embedder_degraded():
+            console.print("[dim]first run downloads the embedding model (~90 MB, one-time)…[/dim]")
         daemon = _local_daemon(config)
-        result = daemon.full_sync()
+        result = _sync_with_progress(daemon)
         message = (
             f"[green]✓[/green] indexed {result['files_indexed']} files "
             f"({result['chunks_written']} chunks), "
@@ -212,7 +289,38 @@ def init(
 
         write_instructions_file(_local_daemon(config).store, config)
         console.print("[green]✓[/green] created .github/copilot-instructions.md")
-    console.print("\nNext: [bold]dot daemon start[/bold] to keep Dot watching in the background.")
+
+    summary = Table(title="Setup summary", show_header=False)
+    summary.add_column(style="bold")
+    summary.add_column()
+    summary.add_row(
+        "embeddings",
+        "[yellow]keyword-hash fallback (degraded)[/yellow]"
+        if _embedder_degraded()
+        else "[green]sentence-transformers (semantic)[/green]",
+    )
+    summary.add_row(
+        "Claude Code",
+        "[green]wired[/green] (CLAUDE.md + hooks + MCP)" if use_claude else "[dim]skipped[/dim]",
+    )
+    summary.add_row(
+        "Copilot instructions",
+        "[green]wired[/green]" if copilot else "[dim]skipped (--copilot to enable)[/dim]",
+    )
+    summary.add_row(
+        "git hook",
+        "[green]installed[/green]"
+        if hook_installed
+        else "[dim]skipped[/dim]"
+        if not git_hook
+        else "[yellow]not installed (no git repo, or an existing non-Dot hook)[/yellow]",
+    )
+    console.print(summary)
+    _warn_if_degraded_embedder()
+    console.print(
+        "\nNext: [bold]dot daemon start[/bold] to keep Dot watching in the background."
+        "\nSomething off? [bold]dot doctor[/bold] diagnoses your setup."
+    )
 
 
 @app.command()
@@ -243,6 +351,10 @@ def status() -> None:
     if data.get("git_branch"):
         table.add_row("git branch", str(data.get("git_branch")))
     console.print(table)
+    if "hash" in str(data.get("embedding_backend", "")).lower():
+        from rich.markup import escape
+
+        console.print(f"[yellow]![/yellow] {escape(_DEGRADED_MSG)}")
 
 
 @app.command()
@@ -269,6 +381,7 @@ def ask(
         console.print_json(json.dumps(output))
     else:
         console.print(output)
+    _warn_if_degraded_embedder()
 
 
 @app.command()
@@ -308,7 +421,7 @@ def sync(force: bool = typer.Option(False, "--force", help="Re-index unchanged f
         console.print("[green]✓[/green] sync started on the running daemon")
         return
     console.print("daemon not running — syncing in-process…")
-    result = _local_daemon(config).full_sync(force=force)
+    result = _sync_with_progress(_local_daemon(config), force=force)
     console.print(
         f"[green]✓[/green] {result['files_indexed']} files indexed, "
         f"{result['chunks_written']} chunks, {result['decisions_captured']} decisions"

@@ -64,6 +64,10 @@ Homepage = "https://github.com/Aryan-MP/dot-context-engine"
 [tool.setuptools.packages.find]
 include = ["dot*"]
 
+[tool.setuptools.package-data]
+# Ship the built web dashboard so `dot dashboard` works for pip installs.
+dot = ["dashboard_dist/**/*"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"

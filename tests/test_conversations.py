@@ -93,8 +93,9 @@ def test_claude_config_dir_respects_env(monkeypatch, tmp_path):
 
 def test_claude_config_dir_defaults_to_home(monkeypatch):
     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    # expanduser reads HOME on POSIX and USERPROFILE on Windows.
     monkeypatch.setenv("HOME", "/tmp/fake-home-xyz")
-    # expanduser respects HOME on POSIX.
+    monkeypatch.setenv("USERPROFILE", "/tmp/fake-home-xyz")
     assert claude_config_dir() == Path("/tmp/fake-home-xyz/.claude")
 
 
