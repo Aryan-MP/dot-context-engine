@@ -6,12 +6,15 @@ import { SidebarProvider } from "./sidebar";
 
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const api = new DotApi();
+  await api.resolveBaseUrl();
   const config = vscode.workspace.getConfiguration("dot");
 
   registerCommands(context, api);
 
-  // Auto-start the daemon for Dot-initialized workspaces.
-  if (config.get<boolean>("autoStartDaemon", true) && !(await api.isUp())) {
+  // Auto-start the daemon for Dot-initialized workspaces. Gate on identity,
+  // not bare reachability: a daemon answering for a *different* project must
+  // not suppress starting this workspace's own daemon.
+  if (config.get<boolean>("autoStartDaemon", true) && !(await api.checkHealth()).up) {
     const root = vscode.workspace.workspaceFolders?.[0];
     if (root) {
       const dotDir = vscode.Uri.joinPath(root.uri, ".dot");
@@ -46,12 +49,25 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   status.command = "dot.showContext";
   context.subscriptions.push(status);
 
+  let mismatchWarned = false;
   const updateStatus = async () => {
-    if (await api.isUp()) {
+    const health = await api.checkHealth();
+    if (health.up) {
       const info = await api.status();
       status.text = "$(circle-filled) dot";
       status.tooltip = `Dot: ${info.files_indexed} files indexed, ${info.memories} memories`;
+    } else if (health.mismatch) {
+      status.text = "$(warning) dot";
+      status.tooltip = `Dot daemon on this port serves a different project: ${health.mismatch}`;
+      if (!mismatchWarned) {
+        mismatchWarned = true;
+        void vscode.window.showWarningMessage(
+          `Dot: the daemon on ${api.baseUrl()} is serving a different project (${health.mismatch}), not this workspace. ` +
+            `Start Dot's daemon for this folder, or set "dot.apiUrl" for this workspace.`
+        );
+      }
     } else {
+      mismatchWarned = false;
       status.text = "$(circle-outline) dot";
       status.tooltip = "Dot daemon offline - run `dot daemon start`";
     }

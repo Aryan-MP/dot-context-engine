@@ -1,3 +1,4 @@
+import { execFile } from "child_process";
 import * as vscode from "vscode";
 import { DotApi } from "./api";
 import { relativeActiveFile } from "./contextProvider";
@@ -60,24 +61,71 @@ export function registerCommands(
     }),
 
     vscode.commands.registerCommand("dot.openDashboard", () => {
-      const base = vscode.workspace
-        .getConfiguration("dot")
-        .get<string>("apiUrl", "http://127.0.0.1:7337");
-      void vscode.env.openExternal(vscode.Uri.parse(`${base}/ui`));
+      void vscode.env.openExternal(vscode.Uri.parse(`${api.baseUrl()}/ui`));
     })
   );
 }
 
-export function startDaemon(): void {
-  runDotCli(["daemon", "start"]);
+export function startDaemon(onDone?: (ok: boolean) => void): void {
+  runDotCli(["daemon", "start"], onDone);
 }
 
-function runDotCli(args: string[]): void {
+function dotExecutable(): string {
+  const configured = vscode.workspace
+    .getConfiguration("dot")
+    .get<string>("executablePath", "")
+    .trim();
+  return configured || "dot";
+}
+
+/**
+ * Run the dot CLI as a child process (not a hidden terminal) so failures are
+ * visible. GUI-launched VS Code often lacks the venv/pipx PATH, which used to
+ * make "Start Daemon" silently do nothing — now it explains itself.
+ */
+function runDotCli(args: string[], onDone?: (ok: boolean) => void): void {
   const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
   if (!cwd) {
     vscode.window.showWarningMessage("Dot: open a workspace folder first.");
+    onDone?.(false);
     return;
   }
-  const terminal = vscode.window.createTerminal({ name: "dot", cwd, hideFromUser: true });
-  terminal.sendText(`dot ${args.join(" ")}`, true);
+  const exe = dotExecutable();
+  execFile(
+    exe,
+    args,
+    { cwd, shell: process.platform === "win32", timeout: 30000 },
+    (error, _stdout, stderr) => {
+      if (!error) {
+        onDone?.(true);
+        return;
+      }
+      const details = `${stderr ?? ""} ${error.message}`;
+      const notFound =
+        (error as NodeJS.ErrnoException).code === "ENOENT" ||
+        /not recognized|command not found|no such file/i.test(details);
+      if (notFound) {
+        void vscode.window
+          .showErrorMessage(
+            `Dot: '${exe}' isn't on VS Code's PATH. If Dot is installed in a ` +
+              `virtualenv or via pipx, set "dot.executablePath" to the full ` +
+              `path of the dot executable.`,
+            "Open Settings"
+          )
+          .then((pick) => {
+            if (pick === "Open Settings") {
+              void vscode.commands.executeCommand(
+                "workbench.action.openSettings",
+                "dot.executablePath"
+              );
+            }
+          });
+      } else {
+        vscode.window.showErrorMessage(
+          `Dot: \`dot ${args.join(" ")}\` failed — ${(stderr || error.message).trim()}`
+        );
+      }
+      onDone?.(false);
+    }
+  );
 }

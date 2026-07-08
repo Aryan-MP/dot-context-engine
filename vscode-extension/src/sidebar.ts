@@ -1,6 +1,6 @@
 import * as vscode from "vscode";
 import { DotApi, DotContext } from "./api";
-import { ContextProvider } from "./contextProvider";
+import { ContextProvider, ContextState } from "./contextProvider";
 
 /** "What Dot knows about this file" - webview in the activity bar. */
 export class SidebarProvider implements vscode.WebviewViewProvider {
@@ -11,7 +11,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     private readonly api: DotApi,
     private readonly contextProvider: ContextProvider
   ) {
-    contextProvider.onContextChanged((context) => this.render(context));
+    contextProvider.onContextChanged((state) => this.render(state));
   }
 
   resolveWebviewView(view: vscode.WebviewView): void {
@@ -33,13 +33,13 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
     this.render(this.contextProvider.currentContext);
   }
 
-  private render(context: DotContext | undefined): void {
+  private render(state: ContextState): void {
     if (!this.view) return;
-    this.view.webview.html = this.html(context);
+    this.view.webview.html = this.html(state);
   }
 
-  private html(context: DotContext | undefined): string {
-    const body = context ? renderContext(context) : renderOffline();
+  private html(state: ContextState): string {
+    const body = state.context ? renderContext(state.context) : renderOffline(state.warning);
     return `<!DOCTYPE html>
 <html>
 <head>
@@ -52,6 +52,7 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
   .meta { opacity: 0.65; font-size: 11px; }
   .kind { display: inline-block; padding: 0 5px; border-radius: 6px; background: var(--vscode-badge-background); color: var(--vscode-badge-foreground); font-size: 10px; margin-right: 4px; }
   .empty { opacity: 0.7; padding: 8px 0; }
+  .plan pre { white-space: pre-wrap; word-break: break-word; margin: 4px 0 0; font-family: var(--vscode-editor-font-family); font-size: 11px; }
   button { background: var(--vscode-button-background); color: var(--vscode-button-foreground); border: none; padding: 4px 10px; border-radius: 3px; cursor: pointer; }
 </style>
 </head>
@@ -79,13 +80,27 @@ function escapeHtml(text: string): string {
     .replace(/"/g, "&quot;");
 }
 
-function renderOffline(): string {
+function renderOffline(warning?: string): string {
+  if (warning) {
+    return `<div class="empty">${escapeHtml(warning).replace(/\n/g, "<br/>")}</div>`;
+  }
   return `<div class="empty">Dot daemon isn't reachable.<br/><br/>
 Start it with <code>dot daemon start</code> in your project, or run
 the <b>Dot: Start Daemon</b> command.</div>`;
 }
 
 function renderContext(context: DotContext): string {
+  const plans = (context.plans ?? [])
+    .map(
+      (plan) => `
+    <div class="item plan">
+      <span class="kind">plan</span>
+      <pre>${escapeHtml(plan.content)}</pre>
+      <div class="meta">${escapeHtml(plan.source)}</div>
+    </div>`
+    )
+    .join("");
+
   const decisions = context.decisions
     .map(
       (decision) => `
@@ -112,6 +127,7 @@ function renderContext(context: DotContext): string {
   return `
   <div class="meta">context for <b>${escapeHtml(context.current_file ?? "workspace")}</b>
    · ${context.tokens_used}/${context.token_budget} tokens · ${context.assembly_ms.toFixed(0)}ms</div>
+  ${plans ? `<h3>Active plan</h3>${plans}` : ""}
   <h3>Decisions</h3>
   ${decisions || '<div class="empty">No captured decisions relevant here yet.</div>'}
   <h3>Related code</h3>

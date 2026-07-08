@@ -67,7 +67,9 @@ def test_conversation_capture(client):
     )
     response = client.post("/memory/conversation", json={"transcript": transcript})
     assert response.status_code == 201
-    assert response.json()["captured"] >= 2
+    # The explicit decision is kept; the low-confidence TODO is dropped —
+    # conversations only capture confident matches (MIN_CONVERSATION_CONFIDENCE).
+    assert response.json()["captured"] == 1
 
 
 def test_graph(client):

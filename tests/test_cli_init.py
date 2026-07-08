@@ -7,7 +7,10 @@ from dot.cli import app
 runner = CliRunner()
 
 
-def test_init_skips_claude_when_not_detected(tmp_path):
+def test_init_skips_claude_when_not_detected(tmp_path, monkeypatch):
+    # Detection also looks for the claude CLI on PATH — hide it so this test
+    # behaves the same on machines that have Claude Code installed.
+    monkeypatch.setattr("shutil.which", lambda cmd: None)
     (tmp_path / "main.py").write_text("print('hi')\n")
     result = runner.invoke(app, ["init", str(tmp_path), "--no-sync"])
     assert result.exit_code == 0, result.output

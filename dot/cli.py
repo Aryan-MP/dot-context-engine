@@ -34,8 +34,19 @@ app = typer.Typer(
 )
 memory_app = typer.Typer(help="Browse and manage captured decisions.", no_args_is_help=True)
 daemon_app = typer.Typer(help="Control the background daemon.", no_args_is_help=True)
+plan_app = typer.Typer(help="Work with the active handoff plan.", no_args_is_help=True)
 app.add_typer(memory_app, name="memory")
 app.add_typer(daemon_app, name="daemon")
+app.add_typer(plan_app, name="plan")
+
+# Piped/redirected output on Windows defaults to a legacy codepage (cp1252)
+# that can't encode ✓/✗ — degrade unsupported characters instead of crashing.
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(errors="replace")
+        except (ValueError, OSError):
+            pass
 
 console = Console()
 
@@ -57,15 +68,31 @@ def _api_base(config: ProjectConfig) -> str:
 
 
 def _try_api(config: ProjectConfig, method: str, path: str, **kwargs):
-    """Call the running daemon's API; returns None if it isn't up."""
+    """Call the running daemon's API; returns None if it isn't up.
+
+    Timeout semantics mirror the MCP server's: a connection failure means the
+    daemon is down (safe to fall back to the local store), but a slow response
+    on a write means the request may have landed — falling back would
+    double-write, so reads fall back and writes stop with a warning.
+    """
     import httpx
 
+    kwargs.setdefault("timeout", 60.0)
     try:
-        response = httpx.request(method, _api_base(config) + path, timeout=10.0, **kwargs)
+        response = httpx.request(method, _api_base(config) + path, **kwargs)
         response.raise_for_status()
         return response
-    except httpx.ConnectError:
+    except (httpx.ConnectError, httpx.ConnectTimeout):
         return None
+    except httpx.TimeoutException:
+        if method.upper() in ("GET", "HEAD"):
+            return None  # reads are idempotent — local fallback is safe
+        console.print(
+            "[yellow]![/yellow] sent to the daemon, but it was slow to confirm. "
+            "It most likely landed — check with `dot memory list`. "
+            "Not re-sent, to avoid a duplicate."
+        )
+        raise typer.Exit(0) from None
 
 
 def _local_daemon(config: ProjectConfig):
@@ -75,8 +102,53 @@ def _local_daemon(config: ProjectConfig):
     return Daemon(config)
 
 
+def _memory_rows(config: ProjectConfig, **params) -> list[dict] | None:
+    """Fetch memories from the running daemon as dicts; None when it's down.
+
+    CLI commands must not open a second store (ChromaDB/SQLite) while the
+    daemon holds one — always try the API first, same rule as the MCP server.
+    """
+    response = _try_api(
+        config, "GET", "/memory", params={k: v for k, v in params.items() if v is not None}
+    )
+    if response is None:
+        return None
+    return response.json()["memories"]
+
+
+def _memory_to_row(memory) -> dict:
+    """Shape a local Memory record like the API's JSON rows."""
+    return {
+        "id": memory.memory_id,
+        "kind": memory.kind,
+        "content": memory.content,
+        "source": memory.source,
+        "file_path": memory.file_path,
+        "tags": memory.tags,
+        "confidence": memory.confidence,
+        "weight": round(memory.weight, 4),
+        "created_at": memory.created_at.isoformat() if memory.created_at else None,
+    }
+
+
+def _print_version(value: bool) -> None:
+    if value:
+        console.print(f"dot {__version__}")
+        raise typer.Exit()
+
+
 @app.callback()
-def main(verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
+def main(
+    verbose: bool = typer.Option(False, "--verbose", "-v"),
+    version: bool = typer.Option(
+        False,
+        "--version",
+        "-V",
+        callback=_print_version,
+        is_eager=True,
+        help="Print the Dot version and exit.",
+    ),
+) -> None:
     logging.basicConfig(
         level=logging.DEBUG if verbose else logging.WARNING,
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
@@ -114,11 +186,73 @@ def doctor(
         raise typer.Exit(1)
 
 
+def _sync_with_progress(daemon, force: bool = False) -> dict:
+    """Run a foreground full_sync with a rich progress bar."""
+    from rich.progress import BarColumn, MofNCompleteColumn, Progress, TextColumn
+
+    with Progress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        console=console,
+        transient=True,
+    ) as progress:
+        task = progress.add_task("indexing…", total=None)
+
+        def _tick(done: int, total: int, path: Path) -> None:
+            progress.update(task, total=total, completed=done, description=f"indexing {path.name}")
+
+        return daemon.full_sync(force=force, on_progress=_tick)
+
+
 def _detect_claude(root: Path) -> bool:
-    """Only wire Claude Code if there's evidence it's used in this project."""
-    return (root / ".claude").is_dir() or (root / "CLAUDE.md").exists() or (
-        root / ".mcp.json"
-    ).exists()
+    """Wire Claude Code if the project shows evidence of it, or the CLI is installed."""
+    import shutil
+
+    return (
+        (root / ".claude").is_dir()
+        or (root / "CLAUDE.md").exists()
+        or (root / ".mcp.json").exists()
+        or shutil.which("claude") is not None
+    )
+
+
+def _embedder_degraded() -> bool:
+    """True when no semantic backend is available (hash-embedder fallback)."""
+    for module in ("sentence_transformers", "fastembed"):
+        try:
+            __import__(module)
+            return False
+        except ImportError:
+            continue
+    return True
+
+
+def _embedder_tier_label() -> str:
+    try:
+        __import__("sentence_transformers")
+        return "[green]sentence-transformers (semantic, full ML stack)[/green]"
+    except ImportError:
+        pass
+    try:
+        __import__("fastembed")
+        return "[green]fastembed (semantic, ONNX)[/green]"
+    except ImportError:
+        return "[yellow]keyword-hash fallback (degraded)[/yellow]"
+
+
+_DEGRADED_MSG = (
+    "semantic search is degraded — no ML stack, using a keyword-hash embedder. "
+    'Fix: pip install "dot-context[ml]"'
+)
+
+
+def _warn_if_degraded_embedder() -> None:
+    # stderr so the warning never pollutes piped output (dot ask/inject)
+    if _embedder_degraded():
+        from rich.markup import escape
+
+        Console(stderr=True).print(f"[yellow]![/yellow] {escape(_DEGRADED_MSG)}")
 
 
 def _ensure_gitignored(root: Path) -> bool:
@@ -148,6 +282,16 @@ def init(
     copilot: bool = typer.Option(
         False, "--copilot", help="Maintain .github/copilot-instructions.md for Copilot"
     ),
+    cursor: bool | None = typer.Option(
+        None,
+        "--cursor/--no-cursor",
+        help="Register the Dot MCP server for Cursor (.cursor/mcp.json). Default: auto-detect.",
+    ),
+    agents_md: bool = typer.Option(
+        True,
+        "--agents-md/--no-agents-md",
+        help="Add a Dot section to AGENTS.md (read by Codex, Cursor, Copilot, Windsurf, …)",
+    ),
     conversations: bool = typer.Option(
         False, "--conversations",
         help="Auto-capture decisions from Claude Code session transcripts "
@@ -161,8 +305,16 @@ def init(
     config = ProjectConfig(project_root=str(root))
 
     use_claude = _detect_claude(root) if claude is None else claude
+    use_cursor = (root / ".cursor").is_dir() if cursor is None else cursor
     config.integrations = [
-        name for name, enabled in (("claude", use_claude), ("copilot", copilot)) if enabled
+        name
+        for name, enabled in (
+            ("claude", use_claude),
+            ("copilot", copilot),
+            ("cursor", use_cursor),
+            ("agents-md", agents_md),
+        )
+        if enabled
     ]
     config.capture_conversations = conversations
     config.save()
@@ -175,10 +327,12 @@ def init(
             "decisions will be captured locally (opt-in, ~/.claude only, no network)"
         )
 
+    hook_installed = False
     if git_hook:
         from dot.integrations.git import GitIntegration
 
-        if GitIntegration(str(root)).install_post_commit_hook():
+        hook_installed = GitIntegration(str(root)).install_post_commit_hook()
+        if hook_installed:
             console.print("[green]✓[/green] installed git post-commit hook")
     if use_claude:
         from dot.integrations import claude as claude_integration
@@ -187,13 +341,25 @@ def init(
             console.print(f"[green]✓[/green] {action}")
     elif claude is None:
         console.print(
-            "[dim]Claude Code not detected — skipped CLAUDE.md. Use --claude to force.[/dim]"
+            "[yellow]![/yellow] Claude Code not detected (no .claude/, CLAUDE.md, .mcp.json, "
+            "or `claude` on PATH) — run `dot init --claude` to wire it up."
         )
+    if agents_md:
+        from dot.integrations import agents_md as agents_md_integration
+
+        for action in agents_md_integration.install(config):
+            console.print(f"[green]✓[/green] {action}")
+    if use_cursor:
+        from dot.integrations import cursor as cursor_integration
+
+        for action in cursor_integration.install(config):
+            console.print(f"[green]✓[/green] {action}")
 
     if sync_now:
-        console.print("indexing project (first run downloads the embedding model)…")
+        if not _embedder_degraded():
+            console.print("[dim]first run downloads the embedding model (~90 MB, one-time)…[/dim]")
         daemon = _local_daemon(config)
-        result = daemon.full_sync()
+        result = _sync_with_progress(daemon)
         message = (
             f"[green]✓[/green] indexed {result['files_indexed']} files "
             f"({result['chunks_written']} chunks), "
@@ -212,7 +378,43 @@ def init(
 
         write_instructions_file(_local_daemon(config).store, config)
         console.print("[green]✓[/green] created .github/copilot-instructions.md")
-    console.print("\nNext: [bold]dot daemon start[/bold] to keep Dot watching in the background.")
+
+    summary = Table(title="Setup summary", show_header=False)
+    summary.add_column(style="bold")
+    summary.add_column()
+    summary.add_row("embeddings", _embedder_tier_label())
+    summary.add_row(
+        "Claude Code",
+        "[green]wired[/green] (CLAUDE.md + hooks + MCP)" if use_claude else "[dim]skipped[/dim]",
+    )
+    summary.add_row(
+        "Copilot instructions",
+        "[green]wired[/green]" if copilot else "[dim]skipped (--copilot to enable)[/dim]",
+    )
+    summary.add_row(
+        "AGENTS.md (Codex/Cursor/Windsurf/…)",
+        "[green]wired[/green]" if agents_md else "[dim]skipped[/dim]",
+    )
+    summary.add_row(
+        "Cursor MCP",
+        "[green]wired[/green] (.cursor/mcp.json)"
+        if use_cursor
+        else "[dim]skipped (--cursor to enable)[/dim]",
+    )
+    summary.add_row(
+        "git hook",
+        "[green]installed[/green]"
+        if hook_installed
+        else "[dim]skipped[/dim]"
+        if not git_hook
+        else "[yellow]not installed (no git repo, or an existing non-Dot hook)[/yellow]",
+    )
+    console.print(summary)
+    _warn_if_degraded_embedder()
+    console.print(
+        "\nNext: [bold]dot daemon start[/bold] to keep Dot watching in the background."
+        "\nSomething off? [bold]dot doctor[/bold] diagnoses your setup."
+    )
 
 
 @app.command()
@@ -243,6 +445,16 @@ def status() -> None:
     if data.get("git_branch"):
         table.add_row("git branch", str(data.get("git_branch")))
     console.print(table)
+    if "hash" in str(data.get("embedding_backend", "")).lower():
+        from rich.markup import escape
+
+        console.print(f"[yellow]![/yellow] {escape(_DEGRADED_MSG)}")
+    if data.get("embedder_changed_from"):
+        console.print(
+            "[yellow]![/yellow] the embedding backend changed since this project was "
+            f"indexed (was: {data['embedder_changed_from']}) — old and new vectors are "
+            "incompatible. Run [bold]dot sync --force[/bold] to re-embed everything."
+        )
 
 
 @app.command()
@@ -269,6 +481,7 @@ def ask(
         console.print_json(json.dumps(output))
     else:
         console.print(output)
+    _warn_if_degraded_embedder()
 
 
 @app.command()
@@ -308,7 +521,7 @@ def sync(force: bool = typer.Option(False, "--force", help="Re-index unchanged f
         console.print("[green]✓[/green] sync started on the running daemon")
         return
     console.print("daemon not running — syncing in-process…")
-    result = _local_daemon(config).full_sync(force=force)
+    result = _sync_with_progress(_local_daemon(config), force=force)
     console.print(
         f"[green]✓[/green] {result['files_indexed']} files indexed, "
         f"{result['chunks_written']} chunks, {result['decisions_captured']} decisions"
@@ -347,21 +560,96 @@ def capture() -> None:
 
 
 @app.command()
+def handoff(
+    plan: str | None = typer.Argument(
+        None, help="The plan text. Omit to read from stdin (pipe a plan file in)."
+    ),
+    label: str = typer.Option("", "--label", help="Short label, e.g. 'billing refactor'"),
+    file: Path | None = typer.Option(None, "--file", help="Read the plan from a file"),
+) -> None:
+    """Hand off a plan so another AI tool can build from it.
+
+    The plan is stored verbatim and durably (exempt from decay); every tool
+    reading from Dot — Copilot, Cursor, a fresh Claude session — sees it as
+    the active plan until a new handoff supersedes it.
+    """
+    if file is not None:
+        content = file.read_text(encoding="utf-8", errors="replace")
+    elif plan is not None:
+        content = plan
+    elif not sys.stdin.isatty():
+        content = sys.stdin.read()
+    else:
+        console.print("[red]No plan given.[/red] Pass it as an argument, --file, or pipe it in.")
+        raise typer.Exit(1)
+    content = content.strip()
+    if len(content) < 3:
+        console.print("[red]Plan is empty — nothing handed off.[/red]")
+        raise typer.Exit(1)
+    if label:
+        content = f"# Plan: {label}\n\n{content}"
+
+    config = _load_config()
+    response = _try_api(
+        config, "POST", "/memory",
+        json={"content": content, "kind": "plan", "source": "cli-handoff"},
+    )
+    if response is None:
+        _local_daemon(config).store.add_memory(
+            content=content, kind="plan", source="cli-handoff"
+        )
+    console.print(
+        "[green]✓[/green] plan handed off — it's now the active plan for every tool "
+        "reading from Dot (supersedes any previous plan)."
+    )
+
+
+@plan_app.command("show")
+def plan_show(
+    fmt: str = typer.Option("text", "--fmt", help="text | json"),
+) -> None:
+    """Print the active handoff plan, if any."""
+    config = _load_config()
+    rows = _memory_rows(config, kind="plan", limit=1)
+    if rows is None:
+        plan = _local_daemon(config).store.latest_plan()
+        rows = [_memory_to_row(plan)] if plan else []
+    if not rows:
+        console.print("no active plan — hand one off with `dot handoff` or the dot_handoff MCP tool")
+        raise typer.Exit(1)
+    row = rows[0]
+    if fmt == "json":
+        console.print_json(json.dumps(row))
+        return
+    date = (row.get("created_at") or "")[:10]
+    console.print(f"[dim]{date} · {row['source']}[/dim]\n")
+    console.print(row["content"])
+
+
+@app.command()
 def forget(pattern: str = typer.Argument(..., help="Regex/substring to match memories")) -> None:
     """Remove memories matching a pattern."""
     config = _load_config()
-    store = _local_daemon(config).store
-    matches = [m for m in store.list_memories(limit=10_000) if pattern.lower() in m.content.lower()]
+    rows = _memory_rows(config, limit=10_000)
+    store = None
+    if rows is None:
+        store = _local_daemon(config).store
+        rows = [_memory_to_row(m) for m in store.list_memories(limit=10_000)]
+    matches = [row for row in rows if pattern.lower() in row["content"].lower()]
     if not matches:
         console.print("no matching memories")
         return
-    for memory in matches[:10]:
-        console.print(f"  [dim]{memory.memory_id[:8]}[/dim] {' '.join(memory.content.split())[:90]}")
+    for row in matches[:10]:
+        console.print(f"  [dim]{row['id'][:8]}[/dim] {' '.join(row['content'].split())[:90]}")
     if len(matches) > 10:
         console.print(f"  … and {len(matches) - 10} more")
     if not typer.confirm(f"Delete {len(matches)} memories?"):
         raise typer.Abort()
-    removed = store.forget_pattern(pattern)
+    if store is None:
+        response = _try_api(config, "POST", "/memory/forget", json={"pattern": pattern})
+        removed = response.json()["removed"] if response is not None else 0
+    else:
+        removed = store.forget_pattern(pattern)
     console.print(f"[green]✓[/green] forgot {removed} memories")
 
 
@@ -374,13 +662,34 @@ def import_cmd(
     ),
 ) -> None:
     """Import memories into this project (shared team file, or an exported file)."""
+    import httpx
+
     from dot.memory.shared import import_file, import_shared
 
     config = _load_config()
+    source = "dot-memories.jsonl" if file is None else str(file)
+    try:
+        response = httpx.post(
+            _api_base(config) + "/memory/import",
+            json={"path": str(file.resolve()) if file else None},
+            timeout=60.0,
+        )
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        response = None
+    if response is not None:
+        if response.status_code == 400:
+            console.print(f"[red]{response.json()['detail']}[/red]")
+            raise typer.Exit(1)
+        response.raise_for_status()
+        imported = response.json()["imported"]
+        if imported:
+            console.print(f"[green]✓[/green] imported {imported} memories from {source}")
+        else:
+            console.print(f"nothing new to import from {source}")
+        return
     store = _local_daemon(config).store
     if file is None:
         imported = import_shared(store, config)
-        source = "dot-memories.jsonl"
     else:
         try:
             imported = import_file(store, file)
@@ -403,6 +712,60 @@ def mcp(
 
     config = _load_config(project, require_init=False)
     serve(config.project_root)
+
+
+@app.command("hook-todo", hidden=True)
+def hook_todo(
+    project: Path | None = typer.Option(None, "--project", help="Project root"),
+) -> None:
+    """PostToolUse(TodoWrite) hook: record the live todo list as the active plan.
+
+    Reads Claude Code's hook payload (JSON) on stdin. Best-effort and
+    non-blocking: with no daemon up, no todos, or no Dot project, it exits
+    quietly without touching anything — so it never slows Claude down.
+    """
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        return
+    todos = (payload.get("tool_input") or {}).get("todos") or []
+    if not todos:
+        return
+
+    mark = {"completed": "x", "in_progress": "»", "pending": " "}
+    lines = []
+    for todo in todos:
+        text = (todo.get("content") or todo.get("activeForm") or "").strip()
+        if text:
+            lines.append(f"- [{mark.get(todo.get('status', 'pending'), ' ')}] {text}")
+    if not lines:
+        return
+    content = "# Plan (live, from Claude Code)\n\n" + "\n".join(lines)
+
+    root = project or find_project_root()
+    if root is None:
+        return
+    config = ProjectConfig.load(Path(root))
+    if not config.dot_dir.exists():
+        return
+
+    # Record only through a running daemon (warm embedder, single writer) so the
+    # hook stays fast. If nothing's up, skip — manual handoff still covers it.
+    from dot.daemon import read_pid_file
+
+    info = read_pid_file(config)
+    port = info[1] if info else config.api_port
+    import httpx
+
+    try:
+        httpx.post(
+            f"http://{config.api_host}:{port}/memory",
+            json={"content": content, "kind": "plan", "source": "claude-code-todo"},
+            timeout=5.0,
+        )
+    except Exception:  # noqa: BLE001 -- a hook must never break the tool that calls it
+        pass
 
 
 @app.command()
@@ -430,9 +793,14 @@ def memory_list(
 ) -> None:
     """Browse captured memories."""
     config = _load_config()
-    store = _local_daemon(config).store
-    memories = store.query_memories(query, n=limit) if query else store.list_memories(kind, limit)
-    if not memories:
+    rows = _memory_rows(config, kind=kind, query=query, limit=limit)
+    if rows is None:
+        store = _local_daemon(config).store
+        memories = (
+            store.query_memories(query, n=limit) if query else store.list_memories(kind, limit)
+        )
+        rows = [_memory_to_row(m) for m in memories]
+    if not rows:
         console.print("no memories yet — they accrue from git commits, comments, and captures")
         return
     table = Table(title="Memories")
@@ -441,11 +809,11 @@ def memory_list(
     table.add_column("content", max_width=80)
     table.add_column("weight", justify="right")
     table.add_column("source", style="dim")
-    for memory in memories:
+    for row in rows:
         table.add_row(
-            memory.memory_id[:8], memory.kind,
-            " ".join(memory.content.split())[:120],
-            f"{memory.weight:.2f}", memory.source,
+            row["id"][:8], row["kind"],
+            " ".join(row["content"].split())[:120],
+            f"{row['weight']:.2f}", row["source"],
         )
     console.print(table)
 
@@ -461,20 +829,31 @@ def memory_add(
     ),
 ) -> None:
     """Capture a decision manually."""
+    from dot.config import SHARED_MEMORIES_FILE
+
     config = _load_config()
-    memory = _local_daemon(config).store.add_memory(
-        content=content, kind=kind, source="manual", file_path=file, tags=tag
+    response = _try_api(
+        config, "POST", "/memory",
+        json={"content": content, "kind": kind, "source": "manual",
+              "file_path": file, "tags": tag, "share": share},
     )
-    console.print(f"[green]✓[/green] captured {memory.memory_id[:8]} ({kind})")
-    if share:
-        from dot.config import SHARED_MEMORIES_FILE
+    if response is not None:
+        data = response.json()
+        console.print(f"[green]✓[/green] captured {data['id'][:8]} ({data['kind']})")
+        shared = data.get("shared", False)
+    else:
         from dot.memory.shared import export_memory
 
-        if export_memory(config, memory):
-            console.print(
-                f"[green]✓[/green] shared — commit [bold]{SHARED_MEMORIES_FILE}[/bold] "
-                "to publish it to your team"
-            )
+        memory = _local_daemon(config).store.add_memory(
+            content=content, kind=kind, source="manual", file_path=file, tags=tag
+        )
+        console.print(f"[green]✓[/green] captured {memory.memory_id[:8]} ({kind})")
+        shared = share and export_memory(config, memory)
+    if shared:
+        console.print(
+            f"[green]✓[/green] shared — commit [bold]{SHARED_MEMORIES_FILE}[/bold] "
+            "to publish it to your team"
+        )
 
 
 @memory_app.command("share")
@@ -482,10 +861,35 @@ def memory_share(
     memory_id: str = typer.Argument(..., help="Memory id (prefix ok) to share with the team"),
 ) -> None:
     """Append an existing memory to dot-memories.jsonl for the team."""
+    import httpx
+
     from dot.config import SHARED_MEMORIES_FILE
     from dot.memory.shared import export_memory
 
     config = _load_config()
+    try:
+        response = httpx.post(
+            _api_base(config) + f"/memory/{memory_id}/share", timeout=60.0
+        )
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        response = None
+    if response is not None:
+        if response.status_code == 404:
+            console.print("[red]no memory with that id[/red]")
+            raise typer.Exit(1)
+        if response.status_code == 409:
+            console.print(f"[red]{response.json()['detail']}; be more specific[/red]")
+            raise typer.Exit(1)
+        response.raise_for_status()
+        data = response.json()
+        if data["shared"]:
+            console.print(
+                f"[green]✓[/green] shared {data['id'][:8]} — commit "
+                f"[bold]{SHARED_MEMORIES_FILE}[/bold] to publish it"
+            )
+        else:
+            console.print("[yellow]already shared[/yellow]")
+        return
     store = _local_daemon(config).store
     candidates = [
         m for m in store.list_memories(limit=10_000, include_archived=True)
@@ -509,10 +913,14 @@ def memory_share(
 @memory_app.command("pull")
 def memory_pull() -> None:
     """Import shared memories from dot-memories.jsonl (after a git pull)."""
-    from dot.memory.shared import import_shared
-
     config = _load_config()
-    imported = import_shared(_local_daemon(config).store, config)
+    response = _try_api(config, "POST", "/memory/import", json={"path": None})
+    if response is not None:
+        imported = response.json()["imported"]
+    else:
+        from dot.memory.shared import import_shared
+
+        imported = import_shared(_local_daemon(config).store, config)
     if imported:
         console.print(f"[green]✓[/green] imported {imported} shared memories")
     else:
@@ -521,12 +929,36 @@ def memory_pull() -> None:
 
 @memory_app.command("export")
 def memory_export(
-    output: Path = typer.Option(Path("dot-memories.json"), "--output", "-o"),
+    output: Path | None = typer.Option(None, "--output", "-o"),
+    md: bool = typer.Option(
+        False, "--md",
+        help="Write a human-readable DECISIONS.md instead of JSON. The daemon "
+        "keeps it fresh hourly once it exists — commit it to share the log.",
+    ),
 ) -> None:
-    """Export all memories as structured JSON."""
+    """Export all memories as structured JSON, or as a committable DECISIONS.md."""
     config = _load_config()
-    store = _local_daemon(config).store
-    payload = {"project": config.project_name, "memories": store.export_memories()}
+    if md:
+        from dot.memory.decision_log import render_decision_log, write_decision_log
+
+        store = _local_daemon(config).store
+        if output is not None:
+            output.write_text(render_decision_log(store), encoding="utf-8")
+            path = output
+        else:
+            path = write_decision_log(store, config)
+        console.print(
+            f"[green]✓[/green] wrote {path} — commit it to share the decision log; "
+            "the daemon refreshes it hourly while it exists"
+        )
+        return
+    output = output or Path("dot-memories.json")
+    response = _try_api(config, "GET", "/memory/export")
+    if response is not None:
+        payload = response.json()
+    else:
+        store = _local_daemon(config).store
+        payload = {"project": config.project_name, "memories": store.export_memories()}
     output.write_text(json.dumps(payload, indent=2))
     console.print(f"[green]✓[/green] exported {len(payload['memories'])} memories to {output}")
 
@@ -535,17 +967,23 @@ def memory_export(
 def memory_delete(memory_id: str = typer.Argument(..., help="Memory id (prefix ok)")) -> None:
     """Forget a single memory by id."""
     config = _load_config()
-    store = _local_daemon(config).store
-    candidates = [m for m in store.list_memories(limit=10_000, include_archived=True)
-                  if m.memory_id.startswith(memory_id)]
-    if not candidates:
+    rows = _memory_rows(config, limit=10_000, include_archived=True)
+    if rows is not None:
+        ids = [row["id"] for row in rows if row["id"].startswith(memory_id)]
+        delete = lambda mid: _try_api(config, "DELETE", f"/memory/{mid}")  # noqa: E731
+    else:
+        store = _local_daemon(config).store
+        ids = [m.memory_id for m in store.list_memories(limit=10_000, include_archived=True)
+               if m.memory_id.startswith(memory_id)]
+        delete = store.delete_memory
+    if not ids:
         console.print("[red]no memory with that id[/red]")
         raise typer.Exit(1)
-    if len(candidates) > 1:
-        console.print(f"[red]{len(candidates)} memories match that prefix; be more specific[/red]")
+    if len(ids) > 1:
+        console.print(f"[red]{len(ids)} memories match that prefix; be more specific[/red]")
         raise typer.Exit(1)
-    store.delete_memory(candidates[0].memory_id)
-    console.print(f"[green]✓[/green] deleted {candidates[0].memory_id[:8]}")
+    delete(ids[0])
+    console.print(f"[green]✓[/green] deleted {ids[0][:8]}")
 
 
 # ----------------------------------------------------------------------
@@ -615,6 +1053,15 @@ def daemon_start(
             pass
         console.print(f"\nFull log: {log_path}. Try [bold]dot doctor[/bold] to diagnose.")
         raise typer.Exit(1)
+
+    if process.poll() is not None and process.returncode == 0:
+        # The child exited cleanly without staying up: a daemon for this
+        # project was already listening, so it declined to start a duplicate.
+        console.print(
+            "[yellow]daemon already running for this project[/yellow] — "
+            "[bold]dot status[/bold] shows the port"
+        )
+        return
 
     console.print(
         f"[green]✓[/green] daemon started (pid {process.pid}) — logs at {log_path}\n"

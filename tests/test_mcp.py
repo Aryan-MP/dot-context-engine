@@ -23,7 +23,7 @@ def test_tools_list(daemon):
     server = McpServer(daemon.config.project_root)
     response = _call(server, "tools/list")
     names = {tool["name"] for tool in response["result"]["tools"]}
-    assert names == {"dot_context", "dot_remember", "dot_status"}
+    assert names == {"dot_context", "dot_remember", "dot_handoff", "dot_status"}
     for tool in response["result"]["tools"]:
         assert tool["inputSchema"]["type"] == "object"
 
@@ -61,6 +61,32 @@ def test_tool_remember_share_writes_jsonl(daemon):
     )
     assert "Shared" in response["result"]["content"][0]["text"]
     assert (Path(daemon.config.project_root) / SHARED_MEMORIES_FILE).exists()
+
+
+def test_tool_handoff_stores_durable_plan(daemon):
+    """A handed-off plan is stored verbatim as kind='plan' and survives decay."""
+    server = McpServer(daemon.config.project_root)
+    plan = (
+        "Step 1: add a /handoff endpoint.\n\n"
+        "Step 2: wire the MCP tool to it.\n\n"
+        "Step 3: have Copilot read it back."
+    )
+    response = _call(
+        server, "tools/call",
+        {"name": "dot_handoff", "arguments": {"plan": plan, "label": "handoff flow"}},
+    )
+    assert response["result"]["isError"] is False
+    assert "Recorded plan" in response["result"]["content"][0]["text"]
+
+    plans = daemon.store.list_memories(kind="plan")
+    assert len(plans) == 1
+    # Stored verbatim (not run through the decision-phrase filter / 6-line clip).
+    assert "Step 1" in plans[0].content and "Step 3" in plans[0].content
+    assert "handoff flow" in plans[0].content
+
+    # Plans are exempt from decay-pruning.
+    daemon.store.prune_decayed()
+    assert len(daemon.store.list_memories(kind="plan")) == 1
 
 
 def test_unknown_tool_and_method(daemon):

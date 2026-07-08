@@ -23,14 +23,16 @@ CLAUDE_MD_TEMPLATE = """
 
 This project runs [Dot](https://github.com/Aryan-MP/dot-context-engine),
 a local context daemon. Prefer the MCP tools (dot_context, dot_remember,
-dot_status) when available; the REST API works from any shell:
+dot_handoff, dot_status) when available; the REST API works from any shell:
 
 - `curl 'http://{host}:{port}/context?query=<your question>&fmt=claude'`
 - `curl 'http://{host}:{port}/memory'` — captured architectural decisions
 - `curl -X POST http://{host}:{port}/memory -H 'content-type: application/json' \\
    -d '{{"content": "<decision>", "kind": "decision"}}'` — record a new decision
 
-Record significant architectural decisions to Dot when you make them.
+Record significant architectural decisions to Dot when you make them. When you
+finish planning and execution moves to another tool, call dot_handoff with the
+plan so that tool can pick it up without you re-explaining.
 """.strip()
 
 
@@ -47,6 +49,21 @@ def _session_start_hook(host: str, port: int) -> list:
                     ),
                 }
             ]
+        }
+    ]
+
+
+def _todo_capture_hook() -> list:
+    """PostToolUse(TodoWrite): mirror Claude's live plan into Dot automatically.
+
+    Every time Claude updates its todo list, the current plan is recorded as
+    the active handoff plan, so another tool can pick it up without anyone
+    asking Claude to record anything.
+    """
+    return [
+        {
+            "matcher": "TodoWrite",
+            "hooks": [{"type": "command", "command": "dot hook-todo"}],
         }
     ]
 
@@ -79,10 +96,17 @@ def install(config: ProjectConfig) -> list[str]:
             settings = None  # type: ignore[assignment]
     if settings is not None:
         hooks = settings.setdefault("hooks", {})
+        changed = False
         if "SessionStart" not in hooks:
             hooks["SessionStart"] = _session_start_hook(host, port)
-            settings_path.write_text(json.dumps(settings, indent=2) + "\n")
             actions.append("added SessionStart hook to .claude/settings.json")
+            changed = True
+        if "PostToolUse" not in hooks:
+            hooks["PostToolUse"] = _todo_capture_hook()
+            actions.append("added TodoWrite capture hook to .claude/settings.json")
+            changed = True
+        if changed:
+            settings_path.write_text(json.dumps(settings, indent=2) + "\n")
 
     actions.extend(install_mcp(config))
     return actions

@@ -10,10 +10,32 @@ directory, CLAUDE.md, or .mcp.json - force with `--claude`):
 - an **MCP server** registered in `.mcp.json` (`dot mcp` on stdio), giving
   Claude native tools: `dot_context` (retrieve ranked context),
   `dot_remember` (record a decision, optionally `share: true` for the team),
-  and `dot_status`
+  `dot_handoff` (hand a plan to another tool), and `dot_status`. When a daemon
+  is running, these tools read and write *through* it, so anything recorded is
+  visible to every other tool instantly — no restart
 - a **CLAUDE.md section** telling Claude how to query Dot's REST API
 - a **SessionStart hook** in `.claude/settings.json` that injects assembled
   context when a session begins
+- a **PostToolUse hook** on `TodoWrite` that records Claude's live plan as the
+  active handoff plan automatically — see [Hooks](hooks.md)
+
+### Cross-tool handoff
+
+Plan in Claude Code, build in another tool, without re-explaining:
+
+1. Claude plans (its `TodoWrite` list, or an explicit `dot_handoff`). The plan
+   lands in Dot as `kind="plan"` — stored verbatim, durable, superseding the
+   previous plan.
+2. Switch to Copilot (`#dotContext`), a terminal agent, or a fresh session.
+   `GET /context` returns the active plan **in full** at the top of the context.
+3. Build from it. The receiving tool never needed the original conversation.
+
+From any shell, the same flow is `dot handoff` (argument, `--file plan.md`, or
+piped stdin; `--label` prefixes a title) and `dot plan show` to read the active
+plan back. Everything human-readable that Dot knows can also be exported as a
+committable log: `dot memory export --md` writes `DECISIONS.md` (decisions,
+rejected alternatives, the active plan and its superseded lineage); while that
+file exists, the daemon refreshes it hourly.
 
 Manual usage inside any session:
 
@@ -68,6 +90,28 @@ then F5 or `vsce package`). It provides:
 For plain Copilot without the extension, the daemon refreshes a Dot-managed
 section of `.github/copilot-instructions.md` hourly with the top-weighted
 decisions - Copilot picks that file up natively.
+
+## Cursor
+
+`dot init` registers the Dot MCP server in `.cursor/mcp.json` automatically
+when a `.cursor/` directory exists (force with `--cursor`). Cursor's agent
+gets the same native tools as Claude Code: `dot_context`, `dot_remember`,
+`dot_handoff`, `dot_status` — reading and writing through the running daemon.
+Cursor also reads AGENTS.md (below), so even without MCP enabled it knows how
+to reach Dot.
+
+## AGENTS.md (Codex, Windsurf, Aider, Zed, …)
+
+AGENTS.md is the cross-tool instruction standard read by dozens of agents.
+`dot init` adds a Dot section to it (creating the file if needed, `--no-agents-md`
+to skip) that teaches every AGENTS.md-reading agent to:
+
+1. check for an active handoff plan before re-planning,
+2. pull ranked context from `GET /context`,
+3. record decisions back via `POST /memory`.
+
+This is how tools Dot has never heard of become integrated: they read the
+standard file, and the standard file points at the daemon.
 
 ## Git
 

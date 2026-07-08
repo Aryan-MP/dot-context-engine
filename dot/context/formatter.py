@@ -63,6 +63,16 @@ def context_to_dict(context: AssembledContext) -> dict:
             }
             for memory in context.decisions
         ],
+        "plans": [
+            {
+                "id": memory.memory_id,
+                "kind": memory.kind,
+                "content": memory.content,
+                "source": memory.source,
+                "created_at": memory.created_at.isoformat() if memory.created_at else None,
+            }
+            for memory in context.plans
+        ],
     }
 
 
@@ -70,6 +80,11 @@ def _format_claude(context: AssembledContext) -> str:
     parts = ["<codebase_context>"]
     if context.current_file:
         parts.append(f"  <current_file>{context.current_file}</current_file>")
+    for memory in context.plans:
+        timestamp = memory.created_at.date().isoformat() if memory.created_at else "unknown"
+        parts.append(f'  <active_plan source="{memory.source}" date="{timestamp}">')
+        parts.append(memory.content)
+        parts.append("  </active_plan>")
     if context.decisions:
         parts.append("  <decisions>")
         for memory in context.decisions:
@@ -98,6 +113,9 @@ def _format_claude(context: AssembledContext) -> str:
 def _format_copilot(context: AssembledContext) -> str:
     """Concise inline-comment style: Copilot context windows are tight."""
     lines = ["// Context from Dot (local codebase memory):"]
+    for memory in context.plans:
+        lines.append("// Active plan to build from:")
+        lines.extend(f"//   {line}" for line in memory.content.splitlines())
     for memory in context.decisions:
         lines.append(f"// [{memory.kind}] {_one_line(memory.content, 140)}")
     for item in context.chunks:
@@ -112,6 +130,10 @@ def _format_markdown(context: AssembledContext) -> str:
     parts = ["## Codebase context (from Dot)"]
     if context.current_file:
         parts.append(f"**Current file:** `{context.current_file}`")
+    for memory in context.plans:
+        timestamp = memory.created_at.date().isoformat() if memory.created_at else ""
+        parts.append(f"\n### Active plan{f' ({timestamp})' if timestamp else ''}")
+        parts.append(memory.content)
     if context.decisions:
         parts.append("\n### Relevant decisions")
         for memory in context.decisions:

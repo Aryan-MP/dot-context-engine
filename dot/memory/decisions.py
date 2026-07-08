@@ -126,6 +126,19 @@ def extract_decisions_from_git(repo_path: str, max_count: int = 500) -> list[Cap
     return decisions
 
 
+# Conversations are chatty: loose patterns ("fixed by", "instead of") that are
+# fine in deliberately-written commit messages produce noise when applied to
+# every paragraph of a transcript. Only keep confident conversational matches.
+MIN_CONVERSATION_CONFIDENCE = 0.7
+
+
+def _decision_memory_id(decision: CapturedDecision) -> str:
+    import hashlib
+
+    # Deterministic id from source+content so re-mining git is idempotent.
+    return hashlib.sha256(f"{decision.source}::{decision.content}".encode()).hexdigest()[:36]
+
+
 class DecisionService:
     """Persists captured decisions into the store, idempotently."""
 
@@ -133,12 +146,6 @@ class DecisionService:
         self.store = store
 
     def capture(self, decision: CapturedDecision) -> Memory:
-        import hashlib
-
-        # Deterministic id from source+content so re-mining git is idempotent.
-        memory_id = hashlib.sha256(
-            f"{decision.source}::{decision.content}".encode()
-        ).hexdigest()[:36]
         return self.store.add_memory(
             content=decision.content,
             kind=decision.kind,
@@ -147,16 +154,21 @@ class DecisionService:
             tags=decision.tags,
             confidence=decision.confidence,
             created_at=decision.created_at,
-            memory_id=memory_id,
+            memory_id=_decision_memory_id(decision),
         )
 
     def mine_git(self, max_count: int = 500) -> int:
         decisions = extract_decisions_from_git(self.store.config.project_root, max_count)
-        for decision in decisions:
+        # Skip already-captured ids: this runs every 15 min over the same
+        # commits, and each capture embeds — re-writing all of them each tick
+        # is pure waste.
+        existing = self.store.existing_memory_ids()
+        new = [d for d in decisions if _decision_memory_id(d) not in existing]
+        for decision in new:
             self.capture(decision)
-        if decisions:
-            logger.info("captured %d decisions from git history", len(decisions))
-        return len(decisions)
+        if new:
+            logger.info("captured %d new decisions from git history", len(new))
+        return len(new)
 
     def capture_from_conversation(self, transcript: str, source: str = "conversation") -> list[Memory]:
         """Extract decisions/action items from an AI conversation transcript."""
@@ -164,6 +176,6 @@ class DecisionService:
         # Split on paragraph boundaries; evaluate each independently.
         for block in re.split(r"\n\s*\n", transcript):
             decision = parse_decision(block, source=source, created_at=datetime.now(UTC))
-            if decision:
+            if decision and decision.confidence >= MIN_CONVERSATION_CONFIDENCE:
                 captured.append(self.capture(decision))
         return captured

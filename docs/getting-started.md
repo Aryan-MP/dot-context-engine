@@ -29,7 +29,7 @@ You need Python 3.11 or newer. Install from PyPI:
 
 ```bash
 pip install "dot-context[ml]"     # recommended: with local embeddings
-dot version                       # expect: dot 0.1.0
+dot --version                     # prints the installed version (also: dot version)
 ```
 
 Or the light build (no ML stack - see the note below):
@@ -266,10 +266,11 @@ project talks to the right port automatically.
 ### Experiment 10: the dashboard
 
 ```bash
-cd <dot-context-engine checkout>/dashboard && npm install && npm run build
-# restart the daemon in your project, then:
-dot dashboard
+dot dashboard        # the web UI ships with the pip package
 ```
+
+(Working from a source checkout instead? Build it once with
+`cd dashboard && npm install && npm run build`, then restart the daemon.)
 
 Expected: a web UI at `/ui` with project stats, a force-directed dependency
 graph, a searchable memory timeline, and a context preview page that shows

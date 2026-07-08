@@ -1,0 +1,85 @@
+# Changelog
+
+## 0.1.0 — 2026-07-08
+
+First stable release. Dot is now positioned around its flagship flow: **plan in
+one AI tool, build in another** — with a shared codebase memory underneath and
+a decision log you can actually read.
+
+### Cross-tool handoff (the headline)
+
+- `dot handoff` and `dot plan show` — hand off a plan from any shell; every
+  tool reading from Dot sees it as the active plan until a new one supersedes
+  it. Plans are stored verbatim and never decay.
+- Claude Code hands off automatically: a `TodoWrite` hook mirrors its live
+  plan into Dot, and the `dot_handoff` MCP tool records explicit handoffs.
+- The context assembler always injects the active plan **in full** (never
+  clipped), in every output format, with its own budget slice.
+
+### New integrations
+
+- **AGENTS.md**: `dot init` writes a Dot section into AGENTS.md — every tool
+  that reads the standard (Codex, Cursor, Copilot, Windsurf, Aider, Zed, …)
+  learns to check the active plan, pull context, and record decisions.
+- **Cursor**: `dot init` registers the Dot MCP server in `.cursor/mcp.json`
+  (auto-detected, or `--cursor`).
+- **DECISIONS.md**: `dot memory export --md` writes a committable, diffable
+  decision log — decisions, rejected alternatives, the active plan and its
+  superseded lineage. The daemon refreshes it hourly while it exists.
+
+### Retrieval
+
+- **Hybrid search**: BM25 (SQLite FTS5, symbol names weighted 5×) fused with
+  vector search via reciprocal-rank fusion, plus a hard boost for exact
+  symbol-name matches. Looking up one specific function is now as reliable as
+  asking a vague question.
+- **Semantic search on the default install**: `fastembed` (ONNX, no torch) is
+  now a default dependency — plain `pip install dot-context` gets real
+  embeddings. The `[ml]` extra (sentence-transformers) uses the same model
+  weights, so upgrading requires no re-index.
+- Embedding-backend switches are detected (`.dot/embedder.json`); `dot status`
+  warns and `dot sync --force` re-embeds instead of silently mixing vector
+  spaces.
+
+### Correctness & robustness
+
+- One writer, always: CLI memory commands route through the running daemon's
+  REST API instead of opening a second ChromaDB/SQLite client against a live
+  index. Slow writes warn instead of double-writing.
+- SQLite WAL mode + busy timeout + an in-process write lock — concurrent
+  writers (watcher, scheduler, API, CLI) no longer race.
+- The git post-commit hook reads the daemon's real port from
+  `.dot/config.json` (multi-project machines pinged the wrong daemon).
+- Superseded plans and decay-pruned memories delete their vectors — retrieval
+  quality no longer degrades as the store ages.
+- Conversation mining only keeps confident matches (≥ 0.7), and git re-mining
+  skips already-captured commits.
+- First-index shows a real progress bar; ignored directories (node_modules,
+  .git, …) are pruned before walking, not after.
+
+### First-run experience
+
+- `dot --version` works (the README said so; now the CLI agrees).
+- `dot init` prints a setup summary table, detects Claude Code via the CLI on
+  PATH too, and says exactly what was wired or skipped and why.
+- `dot doctor` reports the active embedding tier and is linked from the README
+  and init output.
+- The web dashboard ships inside the wheel — `dot dashboard` works on a plain
+  pip install.
+- A degraded (hash) embedder is loudly flagged in init, status, and ask.
+- Full test suite green on Windows (117 tests), including two long-standing
+  Windows-only doctor failures.
+
+### VS Code extension 0.2.0
+
+- Shows the active handoff plan in the sidebar.
+- Daemon identity checks: never shows (or feeds Copilot) another project's
+  memory; warns on mismatch.
+- Resolves the daemon port from `.dot/config.json` instead of assuming 7337.
+- Start/Stop Daemon runs the CLI as a child process with real error reporting;
+  new `dot.executablePath` setting for venv/pipx installs.
+
+## 0.1.0a2 and earlier
+
+Alpha iterations: initial daemon, indexer, memory store, MCP server, VS Code
+extension, Claude Code hooks, and the web dashboard.
