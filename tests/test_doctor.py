@@ -90,19 +90,26 @@ def test_python_check_fails_on_old_interpreter(monkeypatch):
     assert "3.11 or newer" in check.message
 
 
-def test_check_sentence_transformers_ok_when_importable(monkeypatch):
+def test_check_embeddings_ok_with_sentence_transformers(monkeypatch):
     monkeypatch.setitem(sys.modules, "sentence_transformers", type(sys)("sentence_transformers"))
     check = check_sentence_transformers()
     assert check.status == "ok"
-    assert check.message == "importable"
+    assert "sentence-transformers" in check.message
 
 
-def test_check_sentence_transformers_fallback_when_missing(monkeypatch):
+def test_check_embeddings_ok_with_fastembed_only(monkeypatch):
     _poison_modules(monkeypatch, "sentence_transformers")
+    monkeypatch.setitem(sys.modules, "fastembed", type(sys)("fastembed"))
+    check = check_sentence_transformers()
+    assert check.status == "ok"
+    assert "fastembed" in check.message
+
+
+def test_check_embeddings_fails_when_no_backend(monkeypatch):
+    _poison_modules(monkeypatch, "sentence_transformers", "fastembed")
     check = check_sentence_transformers()
     assert check.status == "fail"
-    assert "not importable" in check.message
-    assert "fall back to" in check.message  # notes the fallback
+    assert "hashing" in check.message  # notes the fallback
     assert "dot-context[ml]" in check.message  # actionable install hint
 
 
@@ -199,8 +206,8 @@ def test_check_dot_writable_fails_when_blocked_by_file(tmp_path):
 
 
 def test_check_daemon_reachable_warns_when_down():
-    # Port 1 is privileged and nothing listens there → ConnectError → warn.
-    check = check_daemon_reachable(port=1)
+    # Nothing listens on a just-released ephemeral port → refused/timeout → warn.
+    check = check_daemon_reachable(port=_free_port())
     assert check.status == "warn"
     assert "not running" in check.message
 
@@ -227,7 +234,11 @@ def test_run_doctor_healthy_path(monkeypatch, tmp_path):
 def test_run_doctor_missing_ml_deps_failure(monkeypatch, tmp_path):
     """Missing ML deps surface as failures that mention the fallback path."""
     (tmp_path / ".git").mkdir()
-    _poison_modules(monkeypatch, "sentence_transformers", "chromadb", "tree_sitter", "tree_sitter_language_pack")
+    _poison_modules(
+        monkeypatch,
+        "sentence_transformers", "fastembed",
+        "chromadb", "tree_sitter", "tree_sitter_language_pack",
+    )
     monkeypatch.setattr("dot.doctor.check_daemon_reachable", lambda **k: _ok("daemon"))
 
     checks = run_doctor(project_root=tmp_path, port=_free_port())
@@ -235,9 +246,9 @@ def test_run_doctor_missing_ml_deps_failure(monkeypatch, tmp_path):
     fails = [c for c in checks if c.status == "fail"]
     assert len(fails) == 3
     names = {c.name for c in fails}
-    assert names == {"sentence-transformers", "chromadb", "tree-sitter"}
+    assert names == {"embeddings", "chromadb", "tree-sitter"}
     for c in fails:
-        assert "fall back to" in c.message
+        assert "fall" in c.message or "hashing" in c.message
     # python / port / git / .dot / daemon must all be ok or warn (no extra fails)
     non_ml = [c for c in checks if c.name not in names]
     assert all(c.status != "fail" for c in non_ml)
@@ -319,14 +330,18 @@ def test_doctor_cli_exits_0_when_healthy(monkeypatch, tmp_path):
 def test_doctor_cli_exits_1_when_ml_deps_missing(monkeypatch, tmp_path):
     (tmp_path / ".git").mkdir()
     (tmp_path / ".dot").mkdir()
-    _poison_modules(monkeypatch, "sentence_transformers", "chromadb", "tree_sitter", "tree_sitter_language_pack")
+    _poison_modules(
+        monkeypatch,
+        "sentence_transformers", "fastembed",
+        "chromadb", "tree_sitter", "tree_sitter_language_pack",
+    )
     monkeypatch.setattr("dot.doctor.check_daemon_reachable", lambda **k: _ok("daemon"))
 
     result = runner.invoke(app, ["doctor", "--project", str(tmp_path)])
 
     assert result.exit_code == 1, result.output
     assert "failures" in result.output
-    assert "sentence-transformers" in result.output
+    assert "embeddings" in result.output
     # install hint survives markup escaping through the CLI too
     assert "dot-context[ml]" in result.output
 

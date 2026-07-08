@@ -19,7 +19,11 @@ logger = logging.getLogger(__name__)
 POST_COMMIT_HOOK = """#!/bin/sh
 # Installed by `dot init` — notifies the Dot daemon of new commits.
 # Safe to remove; Dot also picks up commits on its periodic git scan.
-curl -s -X POST http://127.0.0.1:7337/hooks/git/commit -m 2 >/dev/null 2>&1 || true
+# The daemon walks past busy ports and records the real one in
+# .dot/config.json, so read it instead of assuming 7337.
+PORT=$(sed -n 's/.*"api_port"[^0-9]*\\([0-9][0-9]*\\).*/\\1/p' .dot/config.json 2>/dev/null)
+[ -n "$PORT" ] || PORT=7337
+curl -s -X POST "http://127.0.0.1:${PORT}/hooks/git/commit" -m 2 >/dev/null 2>&1 || true
 """
 
 

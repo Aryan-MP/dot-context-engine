@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -23,6 +24,7 @@ from sqlalchemy import (
     Text,
     create_engine,
     delete,
+    event,
     func,
     select,
     update,
@@ -214,9 +216,30 @@ class Store:
         self.embedder = embedder or Embedder(config.embedding_model)
         config.dot_dir.mkdir(parents=True, exist_ok=True)
         self.engine = create_engine(
-            f"sqlite:///{config.db_path}", connect_args={"check_same_thread": False}
+            f"sqlite:///{config.db_path}",
+            connect_args={"check_same_thread": False, "timeout": 15},
         )
+
+        # The daemon writes from several threads (watcher flush, scheduler
+        # jobs, API requests) and CLI fallbacks may write from a second
+        # process. WAL + busy_timeout turns "database is locked" crashes
+        # into short waits.
+        @event.listens_for(self.engine, "connect")
+        def _sqlite_pragmas(dbapi_connection, _record):  # pragma: no cover - trivial
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=15000")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.close()
+
         Base.metadata.create_all(self.engine)
+        # Serializes this process's writers; cross-process safety comes from
+        # WAL + busy_timeout above.
+        self.write_lock = threading.RLock()
+        # Set when the embedding backend differs from the one the index was
+        # built with (see _note_embedder) — surfaced via status/doctor.
+        self.embedder_changed_from: str | None = None
+        self._embedder_noted: str | None = None
 
         self._chroma: _ChromaBackend | None = None
         try:
@@ -226,6 +249,49 @@ class Store:
             logger.info("chromadb not installed; using SQLite brute-force vector search")
         except Exception:
             logger.exception("chromadb init failed; falling back to SQLite vectors")
+
+    def _note_embedder(self) -> None:
+        """Record which vector space the index was built with; flag switches.
+
+        Called after embeds (the backend resolves lazily). A backend switch —
+        e.g. installing [ml] after indexing with the hash embedder — makes old
+        and new vectors incompatible; we detect it and tell the user to
+        `dot sync --force` instead of silently mixing spaces.
+        """
+        identity = self.embedder.identity
+        if identity is None or identity == self._embedder_noted:
+            return
+        self._embedder_noted = identity
+        marker = self.config.dot_dir / "embedder.json"
+        try:
+            previous = None
+            if marker.exists():
+                previous = json.loads(marker.read_text()).get("identity")
+            if previous is None:
+                marker.write_text(json.dumps({"identity": identity}) + "\n")
+            elif previous != identity:
+                self.embedder_changed_from = previous
+                logger.warning(
+                    "embedding backend changed (%s -> %s); existing vectors are "
+                    "incompatible — run `dot sync --force` to re-embed",
+                    previous,
+                    identity,
+                )
+        except (OSError, json.JSONDecodeError):
+            logger.debug("could not read/write embedder marker", exc_info=True)
+
+    def reset_embedder_marker(self) -> None:
+        """Re-stamp the marker after a forced re-index rebuilt every vector."""
+        identity = self.embedder.identity
+        if identity is None:
+            return
+        try:
+            (self.config.dot_dir / "embedder.json").write_text(
+                json.dumps({"identity": identity}) + "\n"
+            )
+            self.embedder_changed_from = None
+        except OSError:
+            pass
 
     def session(self) -> Session:
         return Session(self.engine)
@@ -238,10 +304,11 @@ class Store:
         if not chunks:
             return 0
         embeddings = self.embedder.embed([chunk.embedding_text() for chunk in chunks])
+        self._note_embedder()
         now = datetime.now(UTC)
         file_paths = {chunk.file_path for chunk in chunks}
 
-        with self.session() as session:
+        with self.write_lock, self.session() as session:
             old_ids = session.scalars(
                 select(ChunkRecord.chunk_id).where(ChunkRecord.file_path.in_(file_paths))
             ).all()
@@ -298,7 +365,7 @@ class Store:
         return len(chunks)
 
     def delete_file(self, file_path: str) -> None:
-        with self.session() as session:
+        with self.write_lock, self.session() as session:
             old_ids = session.scalars(
                 select(ChunkRecord.chunk_id).where(ChunkRecord.file_path == file_path)
             ).all()
@@ -448,11 +515,19 @@ class Store:
             embedding_json="" if self._chroma else json.dumps(embedding),
             created_at=created_at or datetime.now(UTC),
         )
-        with self.session() as session:
+        superseded: list[str] = []
+        with self.write_lock, self.session() as session:
             # A new plan supersedes prior ones: archive existing active plans so
             # exactly one handoff plan is live at a time. (Archived rows stay in
             # history and are filtered out of retrieval by `archived == 0`.)
             if kind == "plan":
+                superseded = list(
+                    session.scalars(
+                        select(MemoryRecord.memory_id)
+                        .where(MemoryRecord.kind == "plan", MemoryRecord.archived == 0)
+                        .where(MemoryRecord.memory_id != memory_id)
+                    ).all()
+                )
                 session.execute(
                     update(MemoryRecord)
                     .where(MemoryRecord.kind == "plan", MemoryRecord.archived == 0)
@@ -461,6 +536,10 @@ class Store:
             session.merge(record)
             session.commit()
         if self._chroma:
+            # Archived rows must leave the vector index too, or retrieval
+            # quality decays as superseded entries crowd out live ones.
+            if superseded:
+                self._chroma.delete("memories", superseded)
             self._chroma.upsert("memories", [memory_id], [embedding])
         return Memory.from_record(record, self.config.memory_half_life_days)
 
@@ -520,7 +599,7 @@ class Store:
             return Memory.from_record(record, self.config.memory_half_life_days)
 
     def delete_memory(self, memory_id: str) -> bool:
-        with self.session() as session:
+        with self.write_lock, self.session() as session:
             record = session.get(MemoryRecord, memory_id)
             if record is None:
                 return False
@@ -539,7 +618,7 @@ class Store:
             lowered = pattern.lower()
             matcher = lambda text: lowered in text.lower()  # noqa: E731
         removed = 0
-        with self.session() as session:
+        with self.write_lock, self.session() as session:
             records = session.scalars(select(MemoryRecord)).all()
             doomed = [record for record in records if matcher(record.content)]
             for record in doomed:
@@ -557,8 +636,8 @@ class Store:
         replaced or deleted, even if it sits unused while one tool builds from
         it. Everything else decays normally.
         """
-        archived = 0
-        with self.session() as session:
+        archived_ids: list[str] = []
+        with self.write_lock, self.session() as session:
             records = session.scalars(
                 select(MemoryRecord)
                 .where(MemoryRecord.archived == 0)
@@ -571,9 +650,12 @@ class Store:
                 )
                 if is_forgettable(weight):
                     record.archived = 1
-                    archived += 1
+                    archived_ids.append(record.memory_id)
             session.commit()
-        return archived
+        if self._chroma and archived_ids:
+            # Drop archived vectors so the index only holds live memories.
+            self._chroma.delete("memories", archived_ids)
+        return len(archived_ids)
 
     def export_memories(self) -> list[dict]:
         """All memories as portable JSON-serializable dicts."""
@@ -642,6 +724,7 @@ class Store:
             "memories": memory_count,
             "last_indexed": last_indexed.isoformat() if last_indexed else None,
             "embedding_backend": self.embedder.backend,
+            "embedder_changed_from": self.embedder_changed_from,
             "vector_backend": "chromadb" if self._chroma else "sqlite",
             "storage_bytes": storage_bytes,
             "storage_human": _human_size(storage_bytes),

@@ -127,6 +127,9 @@ class Daemon:
             if written:
                 files_touched += 1
                 chunks_written += written
+        if force:
+            # Every vector was just rebuilt with the current backend.
+            self.store.reset_embedder_marker()
         decisions = self.decisions.mine_git()
         shared = import_shared(self.store, self.config)
         return {

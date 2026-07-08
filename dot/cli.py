@@ -66,15 +66,31 @@ def _api_base(config: ProjectConfig) -> str:
 
 
 def _try_api(config: ProjectConfig, method: str, path: str, **kwargs):
-    """Call the running daemon's API; returns None if it isn't up."""
+    """Call the running daemon's API; returns None if it isn't up.
+
+    Timeout semantics mirror the MCP server's: a connection failure means the
+    daemon is down (safe to fall back to the local store), but a slow response
+    on a write means the request may have landed — falling back would
+    double-write, so reads fall back and writes stop with a warning.
+    """
     import httpx
 
+    kwargs.setdefault("timeout", 60.0)
     try:
-        response = httpx.request(method, _api_base(config) + path, timeout=10.0, **kwargs)
+        response = httpx.request(method, _api_base(config) + path, **kwargs)
         response.raise_for_status()
         return response
-    except httpx.ConnectError:
+    except (httpx.ConnectError, httpx.ConnectTimeout):
         return None
+    except httpx.TimeoutException:
+        if method.upper() in ("GET", "HEAD"):
+            return None  # reads are idempotent — local fallback is safe
+        console.print(
+            "[yellow]![/yellow] sent to the daemon, but it was slow to confirm. "
+            "It most likely landed — check with `dot memory list`. "
+            "Not re-sent, to avoid a duplicate."
+        )
+        raise typer.Exit(0) from None
 
 
 def _local_daemon(config: ProjectConfig):
@@ -82,6 +98,35 @@ def _local_daemon(config: ProjectConfig):
     from dot.daemon import Daemon
 
     return Daemon(config)
+
+
+def _memory_rows(config: ProjectConfig, **params) -> list[dict] | None:
+    """Fetch memories from the running daemon as dicts; None when it's down.
+
+    CLI commands must not open a second store (ChromaDB/SQLite) while the
+    daemon holds one — always try the API first, same rule as the MCP server.
+    """
+    response = _try_api(
+        config, "GET", "/memory", params={k: v for k, v in params.items() if v is not None}
+    )
+    if response is None:
+        return None
+    return response.json()["memories"]
+
+
+def _memory_to_row(memory) -> dict:
+    """Shape a local Memory record like the API's JSON rows."""
+    return {
+        "id": memory.memory_id,
+        "kind": memory.kind,
+        "content": memory.content,
+        "source": memory.source,
+        "file_path": memory.file_path,
+        "tags": memory.tags,
+        "confidence": memory.confidence,
+        "weight": round(memory.weight, 4),
+        "created_at": memory.created_at.isoformat() if memory.created_at else None,
+    }
 
 
 def _print_version(value: bool) -> None:
@@ -171,13 +216,14 @@ def _detect_claude(root: Path) -> bool:
 
 
 def _embedder_degraded() -> bool:
-    """True when the ML stack is missing and Dot falls back to the hashing embedder."""
-    try:
-        import sentence_transformers  # noqa: F401
-
-        return False
-    except ImportError:
-        return True
+    """True when no semantic backend is available (hash-embedder fallback)."""
+    for module in ("sentence_transformers", "fastembed"):
+        try:
+            __import__(module)
+            return False
+        except ImportError:
+            continue
+    return True
 
 
 _DEGRADED_MSG = (
@@ -355,6 +401,12 @@ def status() -> None:
         from rich.markup import escape
 
         console.print(f"[yellow]![/yellow] {escape(_DEGRADED_MSG)}")
+    if data.get("embedder_changed_from"):
+        console.print(
+            "[yellow]![/yellow] the embedding backend changed since this project was "
+            f"indexed (was: {data['embedder_changed_from']}) — old and new vectors are "
+            "incompatible. Run [bold]dot sync --force[/bold] to re-embed everything."
+        )
 
 
 @app.command()
@@ -463,18 +515,26 @@ def capture() -> None:
 def forget(pattern: str = typer.Argument(..., help="Regex/substring to match memories")) -> None:
     """Remove memories matching a pattern."""
     config = _load_config()
-    store = _local_daemon(config).store
-    matches = [m for m in store.list_memories(limit=10_000) if pattern.lower() in m.content.lower()]
+    rows = _memory_rows(config, limit=10_000)
+    store = None
+    if rows is None:
+        store = _local_daemon(config).store
+        rows = [_memory_to_row(m) for m in store.list_memories(limit=10_000)]
+    matches = [row for row in rows if pattern.lower() in row["content"].lower()]
     if not matches:
         console.print("no matching memories")
         return
-    for memory in matches[:10]:
-        console.print(f"  [dim]{memory.memory_id[:8]}[/dim] {' '.join(memory.content.split())[:90]}")
+    for row in matches[:10]:
+        console.print(f"  [dim]{row['id'][:8]}[/dim] {' '.join(row['content'].split())[:90]}")
     if len(matches) > 10:
         console.print(f"  … and {len(matches) - 10} more")
     if not typer.confirm(f"Delete {len(matches)} memories?"):
         raise typer.Abort()
-    removed = store.forget_pattern(pattern)
+    if store is None:
+        response = _try_api(config, "POST", "/memory/forget", json={"pattern": pattern})
+        removed = response.json()["removed"] if response is not None else 0
+    else:
+        removed = store.forget_pattern(pattern)
     console.print(f"[green]✓[/green] forgot {removed} memories")
 
 
@@ -487,13 +547,34 @@ def import_cmd(
     ),
 ) -> None:
     """Import memories into this project (shared team file, or an exported file)."""
+    import httpx
+
     from dot.memory.shared import import_file, import_shared
 
     config = _load_config()
+    source = "dot-memories.jsonl" if file is None else str(file)
+    try:
+        response = httpx.post(
+            _api_base(config) + "/memory/import",
+            json={"path": str(file.resolve()) if file else None},
+            timeout=60.0,
+        )
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        response = None
+    if response is not None:
+        if response.status_code == 400:
+            console.print(f"[red]{response.json()['detail']}[/red]")
+            raise typer.Exit(1)
+        response.raise_for_status()
+        imported = response.json()["imported"]
+        if imported:
+            console.print(f"[green]✓[/green] imported {imported} memories from {source}")
+        else:
+            console.print(f"nothing new to import from {source}")
+        return
     store = _local_daemon(config).store
     if file is None:
         imported = import_shared(store, config)
-        source = "dot-memories.jsonl"
     else:
         try:
             imported = import_file(store, file)
@@ -597,9 +678,14 @@ def memory_list(
 ) -> None:
     """Browse captured memories."""
     config = _load_config()
-    store = _local_daemon(config).store
-    memories = store.query_memories(query, n=limit) if query else store.list_memories(kind, limit)
-    if not memories:
+    rows = _memory_rows(config, kind=kind, query=query, limit=limit)
+    if rows is None:
+        store = _local_daemon(config).store
+        memories = (
+            store.query_memories(query, n=limit) if query else store.list_memories(kind, limit)
+        )
+        rows = [_memory_to_row(m) for m in memories]
+    if not rows:
         console.print("no memories yet — they accrue from git commits, comments, and captures")
         return
     table = Table(title="Memories")
@@ -608,11 +694,11 @@ def memory_list(
     table.add_column("content", max_width=80)
     table.add_column("weight", justify="right")
     table.add_column("source", style="dim")
-    for memory in memories:
+    for row in rows:
         table.add_row(
-            memory.memory_id[:8], memory.kind,
-            " ".join(memory.content.split())[:120],
-            f"{memory.weight:.2f}", memory.source,
+            row["id"][:8], row["kind"],
+            " ".join(row["content"].split())[:120],
+            f"{row['weight']:.2f}", row["source"],
         )
     console.print(table)
 
@@ -628,20 +714,31 @@ def memory_add(
     ),
 ) -> None:
     """Capture a decision manually."""
+    from dot.config import SHARED_MEMORIES_FILE
+
     config = _load_config()
-    memory = _local_daemon(config).store.add_memory(
-        content=content, kind=kind, source="manual", file_path=file, tags=tag
+    response = _try_api(
+        config, "POST", "/memory",
+        json={"content": content, "kind": kind, "source": "manual",
+              "file_path": file, "tags": tag, "share": share},
     )
-    console.print(f"[green]✓[/green] captured {memory.memory_id[:8]} ({kind})")
-    if share:
-        from dot.config import SHARED_MEMORIES_FILE
+    if response is not None:
+        data = response.json()
+        console.print(f"[green]✓[/green] captured {data['id'][:8]} ({data['kind']})")
+        shared = data.get("shared", False)
+    else:
         from dot.memory.shared import export_memory
 
-        if export_memory(config, memory):
-            console.print(
-                f"[green]✓[/green] shared — commit [bold]{SHARED_MEMORIES_FILE}[/bold] "
-                "to publish it to your team"
-            )
+        memory = _local_daemon(config).store.add_memory(
+            content=content, kind=kind, source="manual", file_path=file, tags=tag
+        )
+        console.print(f"[green]✓[/green] captured {memory.memory_id[:8]} ({kind})")
+        shared = share and export_memory(config, memory)
+    if shared:
+        console.print(
+            f"[green]✓[/green] shared — commit [bold]{SHARED_MEMORIES_FILE}[/bold] "
+            "to publish it to your team"
+        )
 
 
 @memory_app.command("share")
@@ -649,10 +746,35 @@ def memory_share(
     memory_id: str = typer.Argument(..., help="Memory id (prefix ok) to share with the team"),
 ) -> None:
     """Append an existing memory to dot-memories.jsonl for the team."""
+    import httpx
+
     from dot.config import SHARED_MEMORIES_FILE
     from dot.memory.shared import export_memory
 
     config = _load_config()
+    try:
+        response = httpx.post(
+            _api_base(config) + f"/memory/{memory_id}/share", timeout=60.0
+        )
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        response = None
+    if response is not None:
+        if response.status_code == 404:
+            console.print("[red]no memory with that id[/red]")
+            raise typer.Exit(1)
+        if response.status_code == 409:
+            console.print(f"[red]{response.json()['detail']}; be more specific[/red]")
+            raise typer.Exit(1)
+        response.raise_for_status()
+        data = response.json()
+        if data["shared"]:
+            console.print(
+                f"[green]✓[/green] shared {data['id'][:8]} — commit "
+                f"[bold]{SHARED_MEMORIES_FILE}[/bold] to publish it"
+            )
+        else:
+            console.print("[yellow]already shared[/yellow]")
+        return
     store = _local_daemon(config).store
     candidates = [
         m for m in store.list_memories(limit=10_000, include_archived=True)
@@ -676,10 +798,14 @@ def memory_share(
 @memory_app.command("pull")
 def memory_pull() -> None:
     """Import shared memories from dot-memories.jsonl (after a git pull)."""
-    from dot.memory.shared import import_shared
-
     config = _load_config()
-    imported = import_shared(_local_daemon(config).store, config)
+    response = _try_api(config, "POST", "/memory/import", json={"path": None})
+    if response is not None:
+        imported = response.json()["imported"]
+    else:
+        from dot.memory.shared import import_shared
+
+        imported = import_shared(_local_daemon(config).store, config)
     if imported:
         console.print(f"[green]✓[/green] imported {imported} shared memories")
     else:
@@ -692,8 +818,12 @@ def memory_export(
 ) -> None:
     """Export all memories as structured JSON."""
     config = _load_config()
-    store = _local_daemon(config).store
-    payload = {"project": config.project_name, "memories": store.export_memories()}
+    response = _try_api(config, "GET", "/memory/export")
+    if response is not None:
+        payload = response.json()
+    else:
+        store = _local_daemon(config).store
+        payload = {"project": config.project_name, "memories": store.export_memories()}
     output.write_text(json.dumps(payload, indent=2))
     console.print(f"[green]✓[/green] exported {len(payload['memories'])} memories to {output}")
 
@@ -702,17 +832,23 @@ def memory_export(
 def memory_delete(memory_id: str = typer.Argument(..., help="Memory id (prefix ok)")) -> None:
     """Forget a single memory by id."""
     config = _load_config()
-    store = _local_daemon(config).store
-    candidates = [m for m in store.list_memories(limit=10_000, include_archived=True)
-                  if m.memory_id.startswith(memory_id)]
-    if not candidates:
+    rows = _memory_rows(config, limit=10_000, include_archived=True)
+    if rows is not None:
+        ids = [row["id"] for row in rows if row["id"].startswith(memory_id)]
+        delete = lambda mid: _try_api(config, "DELETE", f"/memory/{mid}")  # noqa: E731
+    else:
+        store = _local_daemon(config).store
+        ids = [m.memory_id for m in store.list_memories(limit=10_000, include_archived=True)
+               if m.memory_id.startswith(memory_id)]
+        delete = store.delete_memory
+    if not ids:
         console.print("[red]no memory with that id[/red]")
         raise typer.Exit(1)
-    if len(candidates) > 1:
-        console.print(f"[red]{len(candidates)} memories match that prefix; be more specific[/red]")
+    if len(ids) > 1:
+        console.print(f"[red]{len(ids)} memories match that prefix; be more specific[/red]")
         raise typer.Exit(1)
-    store.delete_memory(candidates[0].memory_id)
-    console.print(f"[green]✓[/green] deleted {candidates[0].memory_id[:8]}")
+    delete(ids[0])
+    console.print(f"[green]✓[/green] deleted {ids[0][:8]}")
 
 
 # ----------------------------------------------------------------------

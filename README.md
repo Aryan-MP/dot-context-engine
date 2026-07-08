@@ -55,14 +55,15 @@ underneath all of them:
 Requires **Python 3.11+**. Everything runs locally - no account, no API key, no cloud.
 
 ```bash
-pip install "dot-context[ml]"      # recommended: with local embeddings
+pip install dot-context            # local semantic embeddings via ONNX, no torch
 dot --version
 ```
 
-Or the light build (no ML stack - uses a deterministic hashing embedder instead):
+Want the full ML stack (sentence-transformers on torch, plus ChromaDB vector
+search)? Install the `ml` extra - same model weights, so no re-indexing needed:
 
 ```bash
-pip install dot-context
+pip install "dot-context[ml]"
 ```
 
 For development, clone and install in editable mode:
@@ -206,10 +207,12 @@ make dashboard   # build the web UI into dashboard/dist (served at /ui)
 make extension   # compile the VS Code extension
 ```
 
-The ML stack (`chromadb`, `sentence-transformers`) and tree-sitter are **optional
-extras** - without them Dot degrades to a deterministic hashing embedder, SQLite
-brute-force vector search, and heuristic parsing, so the full pipeline still works
-(and tests run) on any machine.
+Embeddings run in tiers: `sentence-transformers` (the `[ml]` extra) when
+installed, otherwise `fastembed` (a default dependency - ONNX, same model
+weights, no torch), otherwise a deterministic hashing embedder so the pipeline
+still works (and tests run) on any machine. ChromaDB and tree-sitter remain
+optional extras with SQLite brute-force search and heuristic parsing as
+fallbacks.
 
 See [docs/getting-started.md](docs/getting-started.md) for the full
 walkthrough and test experiments, [docs/internals.md](docs/internals.md)

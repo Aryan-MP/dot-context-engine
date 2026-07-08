@@ -48,42 +48,97 @@ def cosine_similarity(a: list[float], b: list[float]) -> float:
 
 
 class Embedder:
-    """Batched, cached, local embedding generation."""
+    """Batched, cached, local embedding generation.
+
+    Backend tiers, best available wins:
+    1. sentence-transformers (the [ml] extra — torch)
+    2. fastembed (default dependency — ONNX, no torch; same MiniLM weights,
+       so its vectors live in the same space as tier 1's)
+    3. deterministic feature hashing (no dependencies at all)
+    """
 
     def __init__(self, model_name: str = "all-MiniLM-L6-v2", batch_size: int = 64) -> None:
         self.model_name = model_name
         self.batch_size = batch_size
-        self._model = None
+        self._encode: object | None = None  # callable(list[str]) -> list[list[float]]
+        self._backend_name: str | None = None
         self._model_failed = False
         self._cache: dict[str, list[float]] = {}
         self._lock = threading.Lock()
 
     @property
     def backend(self) -> str:
-        if self._model is not None:
-            return f"sentence-transformers/{self.model_name}"
+        if self._backend_name is not None:
+            return self._backend_name
         return "feature-hashing (install dot-context[ml] for semantic embeddings)"
 
+    @property
+    def identity(self) -> str | None:
+        """Stable id of the vector space in use, or None until the first embed.
+
+        sentence-transformers and fastembed run the *same* model weights, so
+        they share an identity (keyed by model name); the hash embedder is its
+        own incompatible space. The store records this id so a backend switch
+        is detected instead of silently mixing spaces.
+        """
+        if self._backend_name is not None:
+            return f"model/{self.model_name}"
+        if self._model_failed:
+            return f"feature-hashing/{HASH_DIM}"
+        return None
+
     def _load_model(self):
-        if self._model is not None or self._model_failed:
-            return self._model
+        if self._encode is not None or self._model_failed:
+            return self._encode
         with self._lock:
-            if self._model is not None or self._model_failed:
-                return self._model
+            if self._encode is not None or self._model_failed:
+                return self._encode
             try:
                 from sentence_transformers import (
                     SentenceTransformer,  # type: ignore[import-not-found]
                 )
 
-                logger.info("loading embedding model %s", self.model_name)
-                self._model = SentenceTransformer(self.model_name)
+                logger.info("loading embedding model %s (sentence-transformers)", self.model_name)
+                model = SentenceTransformer(self.model_name)
+
+                def _st_encode(batch: list[str]) -> list[list[float]]:
+                    encoded = model.encode(
+                        batch, show_progress_bar=False, normalize_embeddings=True
+                    )
+                    return [vector.tolist() for vector in encoded]
+
+                self._encode = _st_encode
+                self._backend_name = f"sentence-transformers/{self.model_name}"
+                return self._encode
             except ImportError:
-                logger.info("sentence-transformers not installed; using hash embedder")
+                pass
+            except Exception:
+                logger.exception("failed to load %s via sentence-transformers", self.model_name)
+            try:
+                from fastembed import TextEmbedding  # type: ignore[import-not-found]
+
+                fastembed_name = self.model_name
+                if "/" not in fastembed_name:
+                    fastembed_name = f"sentence-transformers/{fastembed_name}"
+                logger.info("loading embedding model %s (fastembed)", fastembed_name)
+                model = TextEmbedding(model_name=fastembed_name)
+
+                def _fe_encode(batch: list[str]) -> list[list[float]]:
+                    return [vector.tolist() for vector in model.embed(batch)]
+
+                self._encode = _fe_encode
+                self._backend_name = f"fastembed/{self.model_name}"
+                return self._encode
+            except ImportError:
+                logger.info(
+                    "no embedding backend installed (sentence-transformers/fastembed); "
+                    "using hash embedder"
+                )
                 self._model_failed = True
             except Exception:
-                logger.exception("failed to load %s; using hash embedder", self.model_name)
+                logger.exception("failed to load %s via fastembed; using hash embedder", self.model_name)
                 self._model_failed = True
-        return self._model
+        return self._encode
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Embed a batch of texts, using the cache where possible."""
@@ -98,17 +153,20 @@ class Embedder:
                 missing.append((index, text))
 
         if missing:
-            model = self._load_model()
+            encode = self._load_model()
             missing_texts = [text for _, text in missing]
-            if model is not None:
+            if encode is not None:
                 vectors = []
                 for start in range(0, len(missing_texts), self.batch_size):
                     batch = missing_texts[start : start + self.batch_size]
-                    encoded = model.encode(batch, show_progress_bar=False, normalize_embeddings=True)
-                    vectors.extend(vector.tolist() for vector in encoded)
+                    vectors.extend(encode(batch))
             else:
                 vectors = [_hash_embed(text) for text in missing_texts]
 
+            # Bound the cache: the daemon lives for days and a large repo can
+            # push this into hundreds of MB otherwise.
+            if len(self._cache) >= 20_000:
+                self._cache.clear()
             for (index, text), vector in zip(missing, vectors):
                 key = hashlib.sha256(text.encode()).hexdigest()
                 self._cache[key] = vector

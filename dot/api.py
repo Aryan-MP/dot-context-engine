@@ -48,6 +48,16 @@ class ConversationIn(BaseModel):
     source: str = "conversation"
 
 
+class ForgetIn(BaseModel):
+    pattern: str = Field(min_length=1)
+
+
+class ImportIn(BaseModel):
+    # Path to a local export file; None imports the project's shared
+    # dot-memories.jsonl. Localhost-only API, same machine, same filesystem.
+    path: str | None = None
+
+
 class AskIn(BaseModel):
     question: str = Field(min_length=3)
     current_file: str | None = None
@@ -123,12 +133,15 @@ def create_app(daemon: Daemon) -> FastAPI:
     def list_memories(
         kind: str | None = None,
         query: str | None = None,
-        limit: int = Query(default=50, ge=1, le=1000),
+        limit: int = Query(default=50, ge=1, le=10_000),
+        include_archived: bool = False,
     ) -> dict:
         if query:
             memories = daemon.store.query_memories(query, n=limit)
         else:
-            memories = daemon.store.list_memories(kind=kind, limit=limit)
+            memories = daemon.store.list_memories(
+                kind=kind, limit=limit, include_archived=include_archived
+            )
         return {
             "memories": [
                 {
@@ -155,6 +168,42 @@ def create_app(daemon: Daemon) -> FastAPI:
         if not daemon.store.delete_memory(memory_id):
             raise HTTPException(404, "memory not found")
         return {"deleted": memory_id}
+
+    @app.post("/memory/forget")
+    def forget_memories(body: ForgetIn) -> dict:
+        return {"removed": daemon.store.forget_pattern(body.pattern)}
+
+    @app.post("/memory/import")
+    def import_memories(body: ImportIn | None = None) -> dict:
+        from dot.memory.shared import import_file, import_shared
+
+        path = body.path if body else None
+        try:
+            if path:
+                imported = import_file(daemon.store, Path(path))
+            else:
+                imported = import_shared(daemon.store, daemon.config)
+        except (FileNotFoundError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"imported": imported}
+
+    @app.post("/memory/{memory_id}/share")
+    def share_memory(memory_id: str) -> dict:
+        from dot.memory.shared import export_memory
+
+        matches = [
+            m
+            for m in daemon.store.list_memories(limit=10_000, include_archived=True)
+            if m.memory_id.startswith(memory_id)
+        ]
+        if not matches:
+            raise HTTPException(404, "memory not found")
+        if len(matches) > 1:
+            raise HTTPException(409, f"{len(matches)} memories match that prefix")
+        return {
+            "id": matches[0].memory_id,
+            "shared": export_memory(daemon.config, matches[0]),
+        }
 
     @app.get("/graph")
     def graph() -> dict:

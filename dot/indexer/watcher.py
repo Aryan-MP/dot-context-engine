@@ -134,18 +134,24 @@ class ProjectWatcher:
 
 
 def walk_project(config: ProjectConfig) -> list[Path]:
-    """All indexable files in the project, respecting ignore rules."""
+    """All indexable files in the project, respecting ignore rules.
+
+    Prunes ignored directories *before* descending into them — rglob would
+    walk all of node_modules/.git first and filter afterwards, which
+    dominates first-index time on real-world repos.
+    """
+    import os
+
     root = Path(config.project_root)
     ignored = config.ignored_dirs
     extensions = config.indexable_extensions
     results: list[Path] = []
-    for path in root.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in extensions:
-            continue
-        if path.name == SHARED_MEMORIES_FILE:
-            continue  # imported as memories, not indexed as code
-        relative = path.relative_to(root)
-        if any(part in ignored for part in relative.parts):
-            continue
-        results.append(path)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in ignored]
+        for name in filenames:
+            if name == SHARED_MEMORIES_FILE:
+                continue  # imported as memories, not indexed as code
+            path = Path(dirpath) / name
+            if path.suffix.lower() in extensions:
+                results.append(path)
     return results

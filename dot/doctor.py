@@ -80,13 +80,38 @@ def _check_import(
         )
 
 
-def check_sentence_transformers() -> Check:
-    return _check_import(
-        "sentence-transformers",
-        "sentence_transformers",
-        "[ml]",
-        "a deterministic hashing embedder (lower retrieval quality)",
-    )
+def check_embeddings() -> Check:
+    """Which semantic-embedding tier is available?
+
+    sentence-transformers (the [ml] extra) and fastembed (a default
+    dependency, ONNX) run the same model weights; either gives real semantic
+    search. Only when both are missing does Dot fall back to the hash
+    embedder, which is a hard fail for retrieval quality.
+    """
+    try:
+        __import__("sentence_transformers")
+        return Check("embeddings", "ok", "sentence-transformers (full ML stack)")
+    except ImportError:
+        pass
+    try:
+        __import__("fastembed")
+        return Check(
+            "embeddings",
+            "ok",
+            "fastembed (ONNX, no torch) — install 'dot-context[ml]' for the full stack",
+        )
+    except ImportError:
+        return Check(
+            "embeddings",
+            "fail",
+            "no semantic backend — Dot falls back to a deterministic hashing "
+            "embedder (much lower retrieval quality). "
+            "Install with: pip install 'dot-context[ml]' (or: pip install fastembed)",
+        )
+
+
+# Back-compat alias; tests and callers may still import the old name.
+check_sentence_transformers = check_embeddings
 
 
 def check_chromadb() -> Check:
@@ -119,7 +144,11 @@ def check_port_free(port: int = DEFAULT_PORT, daemon_ok: bool = False) -> Check:
         return Check(f"port {port}", "ok", "in use by the Dot daemon")
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            # On Windows SO_REUSEADDR lets bind() succeed on a port another
+            # socket is actively listening on, defeating the check entirely.
+            # POSIX needs it to ignore TIME_WAIT leftovers; Windows doesn't.
+            if sys.platform != "win32":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("127.0.0.1", port))
         return Check(f"port {port}", "ok", "free")
     except OSError:
@@ -185,7 +214,7 @@ def check_daemon_reachable(host: str = "127.0.0.1", port: int = DEFAULT_PORT) ->
         return Check(
             "daemon", "warn", f"responded HTTP {response.status_code} at {host}:{port}"
         )
-    except httpx.ConnectError:
+    except (httpx.ConnectError, httpx.ConnectTimeout):
         return Check(
             "daemon",
             "warn",
