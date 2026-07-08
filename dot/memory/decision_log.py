@@ -47,6 +47,7 @@ def render_decision_log(store: Store) -> str:
     decisions = [m for m in memories if m.kind == "decision"]
     rejected = [m for m in memories if m.kind == "rejected"]
     notes = [m for m in memories if m.kind in ("note", "action_item")]
+    agent_notes = [m for m in memories if m.kind == "agent_note"]
 
     parts = [_HEADER]
 
@@ -70,6 +71,12 @@ def render_decision_log(store: Store) -> str:
         parts.append("## Decisions\n\n" + "\n\n".join(_entry(m) for m in decisions))
     if rejected:
         parts.append("## Rejected alternatives\n\n" + "\n\n".join(_entry(m) for m in rejected))
+    if agent_notes:
+        parts.append(
+            "## Agent notes\n\n"
+            "<sub>Working context left by AI agents for whoever picks the work up next.</sub>\n\n"
+            + "\n\n".join(_entry(m) for m in agent_notes)
+        )
     if notes:
         parts.append("## Notes & action items\n\n" + "\n\n".join(_entry(m) for m in notes))
     if len(parts) == 1:

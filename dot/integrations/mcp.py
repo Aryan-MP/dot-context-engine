@@ -62,7 +62,7 @@ TOOLS = [
                 "content": {"type": "string", "description": "What was decided, and why"},
                 "kind": {
                     "type": "string",
-                    "enum": ["decision", "rejected", "action_item", "note"],
+                    "enum": ["decision", "rejected", "action_item", "note", "agent_note"],
                     "description": "Kind of memory (default: decision)",
                 },
                 "share": {
@@ -94,6 +94,25 @@ TOOLS = [
                 },
             },
             "required": ["plan"],
+        },
+    },
+    {
+        "name": "dot_note",
+        "description": (
+            "Leave an agent note: working context for whoever (or whichever "
+            "tool) picks this work up next — gotchas, half-done state, things "
+            "you discovered that aren't decisions. Notes appear in an 'Agent "
+            "notes' section of the context every tool reads."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": "The note, e.g. 'auth refactor half-done, resume at api.py'",
+                },
+            },
+            "required": ["content"],
         },
     },
     {
@@ -185,6 +204,12 @@ class McpServer:
         if len(content) < 3:
             return "Nothing recorded: content too short."
         return self._record(content, kind=args.get("kind", "decision"), share=bool(args.get("share")))
+
+    def tool_dot_note(self, args: dict) -> str:
+        content = args.get("content", "").strip()
+        if len(content) < 3:
+            return "Nothing recorded: note too short."
+        return self._record(content, kind="agent_note", share=False)
 
     def tool_dot_handoff(self, args: dict) -> str:
         plan = args.get("plan", "").strip()

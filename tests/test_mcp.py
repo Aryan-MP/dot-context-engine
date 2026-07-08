@@ -23,7 +23,7 @@ def test_tools_list(daemon):
     server = McpServer(daemon.config.project_root)
     response = _call(server, "tools/list")
     names = {tool["name"] for tool in response["result"]["tools"]}
-    assert names == {"dot_context", "dot_remember", "dot_handoff", "dot_status"}
+    assert names == {"dot_context", "dot_remember", "dot_note", "dot_handoff", "dot_status"}
     for tool in response["result"]["tools"]:
         assert tool["inputSchema"]["type"] == "object"
 

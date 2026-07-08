@@ -742,7 +742,38 @@ def hook_todo(
     if not lines:
         return
     content = "# Plan (live, from Claude Code)\n\n" + "\n".join(lines)
+    _hook_post_plan(project, content, source="claude-code-todo")
 
+
+@app.command("hook-plan", hidden=True)
+def hook_plan(
+    project: Path | None = typer.Option(None, "--project", help="Project root"),
+) -> None:
+    """PostToolUse(ExitPlanMode) hook: record the approved plan-mode plan.
+
+    Plan mode never calls TodoWrite, so without this hook a plan written in
+    Claude Code's plan mode would never reach Dot. Reads the hook payload
+    (JSON) on stdin; the plan text is in tool_input.plan. Best-effort and
+    non-blocking, like hook-todo.
+    """
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        return
+    plan = ((payload.get("tool_input") or {}).get("plan") or "").strip()
+    if len(plan) < 3:
+        return
+    content = "# Plan (from Claude Code plan mode)\n\n" + plan
+    _hook_post_plan(project, content, source="claude-code-plan-mode")
+
+
+def _hook_post_plan(project: Path | None, content: str, source: str) -> None:
+    """Post a captured plan through a running daemon; skip quietly otherwise.
+
+    Recording only through the daemon (warm embedder, single writer) keeps
+    hooks fast. If nothing's up, manual handoff still covers it.
+    """
     root = project or find_project_root()
     if root is None:
         return
@@ -750,8 +781,6 @@ def hook_todo(
     if not config.dot_dir.exists():
         return
 
-    # Record only through a running daemon (warm embedder, single writer) so the
-    # hook stays fast. If nothing's up, skip — manual handoff still covers it.
     from dot.daemon import read_pid_file
 
     info = read_pid_file(config)
@@ -761,7 +790,7 @@ def hook_todo(
     try:
         httpx.post(
             f"http://{config.api_host}:{port}/memory",
-            json={"content": content, "kind": "plan", "source": "claude-code-todo"},
+            json={"content": content, "kind": "plan", "source": source},
             timeout=5.0,
         )
     except Exception:  # noqa: BLE001 -- a hook must never break the tool that calls it
@@ -787,7 +816,7 @@ def dashboard() -> None:
 # ----------------------------------------------------------------------
 @memory_app.command("list")
 def memory_list(
-    kind: str | None = typer.Option(None, help="decision | rejected | action_item | note"),
+    kind: str | None = typer.Option(None, help="decision | rejected | action_item | note | agent_note"),
     query: str | None = typer.Option(None, "--query", "-q", help="Semantic search"),
     limit: int = typer.Option(20, help="Max results"),
 ) -> None:
@@ -818,24 +847,18 @@ def memory_list(
     console.print(table)
 
 
-@memory_app.command("add")
-def memory_add(
-    content: str = typer.Argument(..., help="The decision/note to remember"),
-    kind: str = typer.Option("decision", help="decision | rejected | action_item | note"),
-    file: str = typer.Option("", "--file", help="Related file path"),
-    tag: list[str] = typer.Option([], "--tag", help="Tags (repeatable)"),
-    share: bool = typer.Option(
-        False, "--share", help="Also append to dot-memories.jsonl so teammates get it"
-    ),
+def _capture_memory(
+    content: str, kind: str, source: str, file: str = "", tags: list[str] | None = None,
+    share: bool = False,
 ) -> None:
-    """Capture a decision manually."""
+    """Record one memory through the daemon (or local store) and print the result."""
     from dot.config import SHARED_MEMORIES_FILE
 
     config = _load_config()
     response = _try_api(
         config, "POST", "/memory",
-        json={"content": content, "kind": kind, "source": "manual",
-              "file_path": file, "tags": tag, "share": share},
+        json={"content": content, "kind": kind, "source": source,
+              "file_path": file, "tags": tags or [], "share": share},
     )
     if response is not None:
         data = response.json()
@@ -845,7 +868,7 @@ def memory_add(
         from dot.memory.shared import export_memory
 
         memory = _local_daemon(config).store.add_memory(
-            content=content, kind=kind, source="manual", file_path=file, tags=tag
+            content=content, kind=kind, source=source, file_path=file, tags=tags or []
         )
         console.print(f"[green]✓[/green] captured {memory.memory_id[:8]} ({kind})")
         shared = share and export_memory(config, memory)
@@ -854,6 +877,64 @@ def memory_add(
             f"[green]✓[/green] shared — commit [bold]{SHARED_MEMORIES_FILE}[/bold] "
             "to publish it to your team"
         )
+
+
+@memory_app.command("add")
+def memory_add(
+    content: str = typer.Argument(..., help="The decision/note to remember"),
+    kind: str = typer.Option("decision", help="decision | rejected | action_item | note | agent_note"),
+    file: str = typer.Option("", "--file", help="Related file path"),
+    tag: list[str] = typer.Option([], "--tag", help="Tags (repeatable)"),
+    share: bool = typer.Option(
+        False, "--share", help="Also append to dot-memories.jsonl so teammates get it"
+    ),
+) -> None:
+    """Capture a decision manually."""
+    _capture_memory(content, kind=kind, source="manual", file=file, tags=tag, share=share)
+
+
+@app.command("add")
+def add(
+    content: str = typer.Argument(..., help="What was decided, and why"),
+    kind: str = typer.Option(
+        "decision", help="decision | rejected | action_item | note | agent_note"
+    ),
+    source: str = typer.Option(
+        "manual", "--as", "--source",
+        help="Who is recording this, e.g. 'cursor', 'copilot', 'ci' — shows up as provenance",
+    ),
+    file: str = typer.Option("", "--file", help="Related file path"),
+    tag: list[str] = typer.Option([], "--tag", help="Tags (repeatable)"),
+    share: bool = typer.Option(
+        False, "--share", help="Also append to dot-memories.jsonl so teammates get it"
+    ),
+) -> None:
+    """Record a decision — the one-word front door, for humans and agents alike.
+
+    Any tool that can run a shell command can write to Dot's shared memory:
+    `dot add "chose SQLite over Postgres: zero-config local-first" --as cursor`.
+    """
+    _capture_memory(content, kind=kind, source=source, file=file, tags=tag, share=share)
+
+
+@app.command("note")
+def note(
+    content: str = typer.Argument(..., help="The note to leave for other agents/sessions"),
+    source: str = typer.Option(
+        "agent", "--as", "--source",
+        help="Which agent/tool is writing, e.g. 'claude-code', 'cursor', 'copilot'",
+    ),
+    file: str = typer.Option("", "--file", help="Related file path"),
+    share: bool = typer.Option(False, "--share", help="Also share via dot-memories.jsonl"),
+) -> None:
+    """Leave an agent note: working context for the next agent or session.
+
+    Agent notes get their own section in assembled context and DECISIONS.md —
+    observations, gotchas, and state ("tests fail without the daemon up",
+    "auth refactor half-done, resume at api.py") that aren't decisions but
+    save the next agent from rediscovering them.
+    """
+    _capture_memory(content, kind="agent_note", source=source, file=file, share=share)
 
 
 @memory_app.command("share")

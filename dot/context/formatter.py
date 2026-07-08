@@ -76,7 +76,15 @@ def context_to_dict(context: AssembledContext) -> dict:
     }
 
 
+def _split_agent_notes(context: AssembledContext) -> tuple[list, list]:
+    """Agent notes get their own section; everything else stays a decision."""
+    notes = [m for m in context.decisions if m.kind == "agent_note"]
+    rest = [m for m in context.decisions if m.kind != "agent_note"]
+    return rest, notes
+
+
 def _format_claude(context: AssembledContext) -> str:
+    decisions, agent_notes = _split_agent_notes(context)
     parts = ["<codebase_context>"]
     if context.current_file:
         parts.append(f"  <current_file>{context.current_file}</current_file>")
@@ -85,9 +93,17 @@ def _format_claude(context: AssembledContext) -> str:
         parts.append(f'  <active_plan source="{memory.source}" date="{timestamp}">')
         parts.append(memory.content)
         parts.append("  </active_plan>")
-    if context.decisions:
+    if agent_notes:
+        parts.append("  <agent_notes>")
+        for memory in agent_notes:
+            timestamp = memory.created_at.date().isoformat() if memory.created_at else "unknown"
+            parts.append(f'    <note from="{memory.source}" date="{timestamp}">')
+            parts.append(f"      {memory.content}")
+            parts.append("    </note>")
+        parts.append("  </agent_notes>")
+    if decisions:
         parts.append("  <decisions>")
-        for memory in context.decisions:
+        for memory in decisions:
             timestamp = memory.created_at.date().isoformat() if memory.created_at else "unknown"
             parts.append(
                 f'    <decision kind="{memory.kind}" source="{memory.source}" date="{timestamp}">'
@@ -112,11 +128,14 @@ def _format_claude(context: AssembledContext) -> str:
 
 def _format_copilot(context: AssembledContext) -> str:
     """Concise inline-comment style: Copilot context windows are tight."""
+    decisions, agent_notes = _split_agent_notes(context)
     lines = ["// Context from Dot (local codebase memory):"]
     for memory in context.plans:
         lines.append("// Active plan to build from:")
         lines.extend(f"//   {line}" for line in memory.content.splitlines())
-    for memory in context.decisions:
+    for memory in agent_notes:
+        lines.append(f"// [note from {memory.source}] {_one_line(memory.content, 140)}")
+    for memory in decisions:
         lines.append(f"// [{memory.kind}] {_one_line(memory.content, 140)}")
     for item in context.chunks:
         chunk = item.chunk
@@ -127,6 +146,7 @@ def _format_copilot(context: AssembledContext) -> str:
 
 
 def _format_markdown(context: AssembledContext) -> str:
+    decisions, agent_notes = _split_agent_notes(context)
     parts = ["## Codebase context (from Dot)"]
     if context.current_file:
         parts.append(f"**Current file:** `{context.current_file}`")
@@ -134,9 +154,14 @@ def _format_markdown(context: AssembledContext) -> str:
         timestamp = memory.created_at.date().isoformat() if memory.created_at else ""
         parts.append(f"\n### Active plan{f' ({timestamp})' if timestamp else ''}")
         parts.append(memory.content)
-    if context.decisions:
+    if agent_notes:
+        parts.append("\n### Agent notes")
+        for memory in agent_notes:
+            timestamp = memory.created_at.date().isoformat() if memory.created_at else ""
+            parts.append(f"- **{memory.source}** ({timestamp}): {_one_line(memory.content, 300)}")
+    if decisions:
         parts.append("\n### Relevant decisions")
-        for memory in context.decisions:
+        for memory in decisions:
             timestamp = memory.created_at.date().isoformat() if memory.created_at else ""
             parts.append(f"- **{memory.kind}** ({memory.source}, {timestamp}): {_one_line(memory.content, 300)}")
     if context.chunks:

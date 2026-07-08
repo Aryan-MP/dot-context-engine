@@ -35,7 +35,9 @@ logger = logging.getLogger(__name__)
 
 class MemoryIn(BaseModel):
     content: str = Field(min_length=3)
-    kind: Literal["decision", "rejected", "action_item", "note", "conversation", "plan"] = "note"
+    kind: Literal[
+        "decision", "rejected", "action_item", "note", "agent_note", "conversation", "plan"
+    ] = "note"
     source: str = "api"
     file_path: str = ""
     tags: list[str] = []
@@ -206,8 +208,12 @@ def create_app(daemon: Daemon) -> FastAPI:
         }
 
     @app.get("/graph")
-    def graph() -> dict:
-        return daemon.store.dependency_graph()
+    def graph(
+        memories: bool = Query(
+            False, description="Overlay memories as nodes linked to their files"
+        ),
+    ) -> dict:
+        return daemon.store.dependency_graph(include_memories=memories)
 
     @app.post("/ask")
     def ask(body: AskIn):

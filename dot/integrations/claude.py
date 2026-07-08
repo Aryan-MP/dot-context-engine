@@ -23,12 +23,14 @@ CLAUDE_MD_TEMPLATE = """
 
 This project runs [Dot](https://github.com/Aryan-MP/dot-context-engine),
 a local context daemon. Prefer the MCP tools (dot_context, dot_remember,
-dot_handoff, dot_status) when available; the REST API works from any shell:
+dot_note, dot_handoff, dot_status) when available; the REST API works from
+any shell:
 
 - `curl 'http://{host}:{port}/context?query=<your question>&fmt=claude'`
 - `curl 'http://{host}:{port}/memory'` — captured architectural decisions
-- `curl -X POST http://{host}:{port}/memory -H 'content-type: application/json' \\
-   -d '{{"content": "<decision>", "kind": "decision"}}'` — record a new decision
+- `dot add "<decision>" --as claude-code` — record a new decision
+- `dot note "<note>" --as claude-code` — leave working context for the next
+  agent/session (gotchas, half-done state)
 
 Record significant architectural decisions to Dot when you make them. When you
 finish planning and execution moves to another tool, call dot_handoff with the
@@ -53,18 +55,26 @@ def _session_start_hook(host: str, port: int) -> list:
     ]
 
 
-def _todo_capture_hook() -> list:
-    """PostToolUse(TodoWrite): mirror Claude's live plan into Dot automatically.
+def _plan_capture_hooks() -> list:
+    """PostToolUse(TodoWrite + ExitPlanMode): mirror Claude's plan into Dot.
 
-    Every time Claude updates its todo list, the current plan is recorded as
-    the active handoff plan, so another tool can pick it up without anyone
-    asking Claude to record anything.
+    Two capture paths, because Claude Code produces plans two ways:
+    - TodoWrite: the live todo list during execution.
+    - ExitPlanMode: the approved plan when leaving plan mode — without this
+      matcher, "plan in Claude, build elsewhere" silently loses plan-mode
+      plans, since plan mode typically never calls TodoWrite.
+    Either way the plan lands in Dot as the active handoff plan, so another
+    tool can pick it up without anyone asking Claude to record anything.
     """
     return [
         {
             "matcher": "TodoWrite",
             "hooks": [{"type": "command", "command": "dot hook-todo"}],
-        }
+        },
+        {
+            "matcher": "ExitPlanMode",
+            "hooks": [{"type": "command", "command": "dot hook-plan"}],
+        },
     ]
 
 
@@ -101,10 +111,19 @@ def install(config: ProjectConfig) -> list[str]:
             hooks["SessionStart"] = _session_start_hook(host, port)
             actions.append("added SessionStart hook to .claude/settings.json")
             changed = True
-        if "PostToolUse" not in hooks:
-            hooks["PostToolUse"] = _todo_capture_hook()
-            actions.append("added TodoWrite capture hook to .claude/settings.json")
-            changed = True
+        post_tool_use = hooks.setdefault("PostToolUse", [])
+        if isinstance(post_tool_use, list):
+            existing_matchers = {
+                entry.get("matcher") for entry in post_tool_use if isinstance(entry, dict)
+            }
+            for capture_hook in _plan_capture_hooks():
+                if capture_hook["matcher"] not in existing_matchers:
+                    post_tool_use.append(capture_hook)
+                    actions.append(
+                        f"added {capture_hook['matcher']} plan-capture hook "
+                        "to .claude/settings.json"
+                    )
+                    changed = True
         if changed:
             settings_path.write_text(json.dumps(settings, indent=2) + "\n")
 

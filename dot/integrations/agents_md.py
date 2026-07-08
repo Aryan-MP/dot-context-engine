@@ -34,15 +34,20 @@ Before starting non-trivial work:
 While working:
 
 - **Record significant decisions** (and rejected alternatives) so the next
-  agent/session knows the why:
-  `curl -s -X POST http://{host}:{port}/memory -H 'content-type: application/json' \\
-   -d '{{"content": "<what was decided and why>", "kind": "decision"}}'`
+  agent/session knows the why — the `dot` CLI is the quickest way:
+  `dot add "<what was decided and why>" --as <your-tool-name>`
+  (or `curl -s -X POST http://{host}:{port}/memory -H 'content-type: application/json' \\
+   -d '{{"content": "<what was decided and why>", "kind": "decision"}}'`)
+- **Leave agent notes** — working context for whoever picks the work up next
+  (gotchas, half-done state, things you discovered that aren't decisions):
+  `dot note "<the note>" --as <your-tool-name>`
+  Notes show up in an "Agent notes" section of the context every tool reads.
 - **Hand off a plan** when execution moves to another tool:
   `curl -s -X POST http://{host}:{port}/memory -H 'content-type: application/json' \\
    -d '{{"content": "<the full plan>", "kind": "plan"}}'`
 
 Tools with MCP support can use the `dot` MCP server (`dot mcp`) instead:
-tools `dot_context`, `dot_remember`, `dot_handoff`, `dot_status`.
+tools `dot_context`, `dot_remember`, `dot_note`, `dot_handoff`, `dot_status`.
 """.strip()
 
 

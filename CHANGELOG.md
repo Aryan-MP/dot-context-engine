@@ -1,5 +1,40 @@
 # Changelog
 
+## Unreleased
+
+### Plan mode is now truly captured
+
+- New `ExitPlanMode` PostToolUse hook (`dot hook-plan`): approving a plan in
+  Claude Code's **plan mode** records it as the active handoff plan. Previously
+  only the `TodoWrite` hook existed, and plan mode never calls TodoWrite — so
+  "plan in Claude, build elsewhere" silently lost plan-mode plans.
+- `dot init` now *merges* missing capture hooks into an existing
+  `.claude/settings.json` instead of skipping when `PostToolUse` already
+  exists — re-run it once to upgrade older installs.
+
+### Agent notes + the one-word front door
+
+- `dot add "…" --as <tool>` — top-level decision capture with provenance, so
+  any agent or script can write to the shared memory with one word.
+- `dot note "…" --as <tool>` — a new `agent_note` memory kind: working context
+  (gotchas, half-done state) for whoever picks the work up next. Notes get
+  their own **Agent notes** section in assembled context (all formats) and in
+  DECISIONS.md, and the freshest notes are always included even when they
+  don't match the query.
+- New `dot_note` MCP tool; `dot_remember` accepts `kind: agent_note`.
+- AGENTS.md and CLAUDE.md templates teach agents `dot add` / `dot note`.
+
+### Graph
+
+- `GET /graph?memories=true` overlays memories as nodes linked to the files
+  they were recorded against (`about` edges), so "what do we know about this
+  file" is one hop. File-path matching is separator-agnostic.
+
+### Docs
+
+- New [Try it walkthrough](docs/walkthrough.md): one feature, three tools,
+  every headline capability exercised in ~15 minutes.
+
 ## 0.1.0 — 2026-07-08
 
 First stable release. Dot is now positioned around its flagship flow: **plan in
