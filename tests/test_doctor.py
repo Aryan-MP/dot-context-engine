@@ -116,7 +116,7 @@ def test_check_embeddings_fails_when_no_backend(monkeypatch):
 def test_check_chromadb_fallback_when_missing(monkeypatch):
     _poison_modules(monkeypatch, "chromadb")
     check = check_chromadb()
-    assert check.status == "fail"
+    assert check.status == "warn"  # has a working fallback — must not hard-fail
     assert "fall back to" in check.message
     assert "dot-context[ml]" in check.message
 
@@ -124,7 +124,7 @@ def test_check_chromadb_fallback_when_missing(monkeypatch):
 def test_check_tree_sitter_fallback_when_missing(monkeypatch):
     _poison_modules(monkeypatch, "tree_sitter", "tree_sitter_language_pack")
     check = check_tree_sitter()
-    assert check.status == "fail"
+    assert check.status == "warn"  # has a working fallback — must not hard-fail
     assert "fall back to" in check.message
     assert "dot-context[treesitter]" in check.message
 
@@ -243,14 +243,17 @@ def test_run_doctor_missing_ml_deps_failure(monkeypatch, tmp_path):
 
     checks = run_doctor(project_root=tmp_path, port=_free_port())
 
+    # Only embeddings hard-fails (retrieval collapses without any backend);
+    # chromadb/tree-sitter degrade gracefully and must only warn.
     fails = [c for c in checks if c.status == "fail"]
-    assert len(fails) == 3
-    names = {c.name for c in fails}
-    assert names == {"embeddings", "chromadb", "tree-sitter"}
-    for c in fails:
-        assert "fall" in c.message or "hashing" in c.message
+    assert {c.name for c in fails} == {"embeddings"}
+    warns = {c.name for c in checks if c.status == "warn"}
+    assert {"chromadb", "tree-sitter"} <= warns
+    for c in checks:
+        if c.name in ("embeddings", "chromadb", "tree-sitter"):
+            assert "fall" in c.message or "hashing" in c.message
     # python / port / git / .dot / daemon must all be ok or warn (no extra fails)
-    non_ml = [c for c in checks if c.name not in names]
+    non_ml = [c for c in checks if c.name != "embeddings"]
     assert all(c.status != "fail" for c in non_ml)
 
 

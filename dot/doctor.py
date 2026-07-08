@@ -6,11 +6,11 @@ scripts can gate on it.
 
 Design notes
 ------------
-- Optional ML deps (sentence-transformers, chromadb, tree-sitter) are a *fail*
-  when missing, but the message always notes the graceful-degradation fallback
-  and the exact `pip install` extra that fixes it — so a failure is actionable,
-  never a dead end. This matches the "exits non-zero when missing ML deps"
-  success criterion while still surfacing the fallback.
+- Embeddings are the only import that can hard-fail: with neither
+  sentence-transformers nor fastembed installed retrieval quality collapses.
+  chromadb/tree-sitter missing are *warnings* — both have working fallbacks
+  and the default install must pass doctor cleanly. Every message notes the
+  fallback and the exact `pip install` extra that upgrades it.
 - The daemon-reachable check is a *warn* (not fail): it is perfectly normal to
   run `dot doctor` before starting the daemon.
 - Port-free and daemon-reachable are reconciled: if the daemon answers on the
@@ -67,14 +67,19 @@ def _check_python() -> Check:
 def _check_import(
     label: str, module: str, install_extra: str, fallback: str
 ) -> Check:
-    """Try to import `module`; on failure, report the fallback + install hint."""
+    """Try to import `module`; on failure, report the fallback + install hint.
+
+    These are *warnings*, not failures: every optional dep has a working
+    fallback, and the default install (no [ml]/[treesitter] extras) must pass
+    doctor cleanly — semantic search comes from fastembed either way.
+    """
     try:
         __import__(module)
         return Check(label, "ok", "importable")
     except ImportError:
         return Check(
             label,
-            "fail",
+            "warn",
             f"not importable — Dot will fall back to {fallback}. "
             f"Install with: pip install 'dot-context{install_extra}'",
         )
@@ -131,7 +136,7 @@ def check_tree_sitter() -> Check:
     except ImportError:
         return Check(
             "tree-sitter",
-            "fail",
+            "warn",
             "not importable — Dot will fall back to ast/regex parsing for "
             "non-Python files (no docstrings, estimated block ends). "
             "Install with: pip install 'dot-context[treesitter]'",

@@ -228,6 +228,19 @@ def _embedder_degraded() -> bool:
     return True
 
 
+def _embedder_tier_label() -> str:
+    try:
+        __import__("sentence_transformers")
+        return "[green]sentence-transformers (semantic, full ML stack)[/green]"
+    except ImportError:
+        pass
+    try:
+        __import__("fastembed")
+        return "[green]fastembed (semantic, ONNX)[/green]"
+    except ImportError:
+        return "[yellow]keyword-hash fallback (degraded)[/yellow]"
+
+
 _DEGRADED_MSG = (
     "semantic search is degraded — no ML stack, using a keyword-hash embedder. "
     'Fix: pip install "dot-context[ml]"'
@@ -369,12 +382,7 @@ def init(
     summary = Table(title="Setup summary", show_header=False)
     summary.add_column(style="bold")
     summary.add_column()
-    summary.add_row(
-        "embeddings",
-        "[yellow]keyword-hash fallback (degraded)[/yellow]"
-        if _embedder_degraded()
-        else "[green]sentence-transformers (semantic)[/green]",
-    )
+    summary.add_row("embeddings", _embedder_tier_label())
     summary.add_row(
         "Claude Code",
         "[green]wired[/green] (CLAUDE.md + hooks + MCP)" if use_claude else "[dim]skipped[/dim]",
