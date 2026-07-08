@@ -27,6 +27,7 @@ from sqlalchemy import (
     event,
     func,
     select,
+    text,
     update,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
@@ -250,6 +251,83 @@ class Store:
         except Exception:
             logger.exception("chromadb init failed; falling back to SQLite vectors")
 
+        self._fts = self._init_fts()
+
+    # ------------------------------------------------------------------
+    # Lexical channel (SQLite FTS5)
+    # ------------------------------------------------------------------
+    def _init_fts(self) -> bool:
+        """Create the FTS5 index for the lexical retrieval channel.
+
+        Hybrid retrieval: embeddings are strong on intent and weak on exact
+        names; BM25 over content + symbols catches the exact-identifier
+        queries embeddings miss. Returns False (vector-only mode) when the
+        SQLite build lacks FTS5.
+        """
+        try:
+            with self.engine.connect() as conn:
+                conn.execute(
+                    text(
+                        "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
+                        "chunk_id UNINDEXED, symbol, content, tokenize='porter unicode61')"
+                    )
+                )
+                conn.commit()
+                # Backfill for stores indexed before FTS existed.
+                count = conn.execute(text("SELECT count(*) FROM chunks_fts")).scalar() or 0
+                if count == 0:
+                    conn.execute(
+                        text(
+                            "INSERT INTO chunks_fts (chunk_id, symbol, content) "
+                            "SELECT chunk_id, symbol, content FROM chunks"
+                        )
+                    )
+                    conn.commit()
+            return True
+        except Exception:
+            logger.info("SQLite FTS5 unavailable; lexical search channel disabled")
+            return False
+
+    @staticmethod
+    def _fts_match_expr(query: str) -> str:
+        """Build a safe FTS5 MATCH expression: OR of quoted query tokens."""
+        tokens = re.findall(r"[A-Za-z0-9_]+", query)[:24]
+        return " OR ".join(f'"{token}"' for token in tokens)
+
+    def _lexical_search(self, query: str, n_results: int) -> list[str]:
+        """chunk_ids ranked by BM25 (symbols weighted over content)."""
+        if not self._fts:
+            return []
+        match = self._fts_match_expr(query)
+        if not match:
+            return []
+        try:
+            with self.engine.connect() as conn:
+                rows = conn.execute(
+                    text(
+                        "SELECT chunk_id FROM chunks_fts WHERE chunks_fts MATCH :match "
+                        "ORDER BY bm25(chunks_fts, 0.0, 5.0, 1.0) LIMIT :n"
+                    ),
+                    {"match": match, "n": n_results},
+                ).all()
+            return [row[0] for row in rows]
+        except Exception:
+            logger.debug("lexical search failed for %r", query, exc_info=True)
+            return []
+
+    def _exact_symbol_ids(self, query: str) -> set[str]:
+        """Chunks whose symbol name literally appears in the query."""
+        tokens = {t.lower() for t in re.findall(r"[A-Za-z0-9_]+", query)}
+        if not tokens:
+            return set()
+        with self.session() as session:
+            rows = session.execute(
+                select(ChunkRecord.chunk_id, ChunkRecord.symbol).where(
+                    func.lower(ChunkRecord.symbol).in_(tokens)
+                )
+            ).all()
+        return {chunk_id for chunk_id, _ in rows}
+
     def _note_embedder(self) -> None:
         """Record which vector space the index was built with; flag switches.
 
@@ -316,6 +394,19 @@ class Store:
             session.execute(
                 delete(DependencyEdge).where(DependencyEdge.source_file.in_(file_paths))
             )
+            if self._fts:
+                for old_id in old_ids:
+                    session.execute(
+                        text("DELETE FROM chunks_fts WHERE chunk_id = :cid"), {"cid": old_id}
+                    )
+                for chunk in chunks:
+                    session.execute(
+                        text(
+                            "INSERT INTO chunks_fts (chunk_id, symbol, content) "
+                            "VALUES (:cid, :symbol, :content)"
+                        ),
+                        {"cid": chunk.chunk_id, "symbol": chunk.symbol, "content": chunk.content},
+                    )
 
             seen_edges: set[tuple[str, str]] = set()
             for chunk, embedding in zip(chunks, embeddings):
@@ -369,6 +460,11 @@ class Store:
             old_ids = session.scalars(
                 select(ChunkRecord.chunk_id).where(ChunkRecord.file_path == file_path)
             ).all()
+            if self._fts:
+                for old_id in old_ids:
+                    session.execute(
+                        text("DELETE FROM chunks_fts WHERE chunk_id = :cid"), {"cid": old_id}
+                    )
             session.execute(delete(ChunkRecord).where(ChunkRecord.file_path == file_path))
             session.execute(delete(DependencyEdge).where(DependencyEdge.source_file == file_path))
             session.execute(delete(FileRecord).where(FileRecord.file_path == file_path))
@@ -382,13 +478,36 @@ class Store:
             return record.content_hash if record else None
 
     def query_chunks(self, query: str, n_results: int = 20) -> list[StoredChunk]:
-        """Vector similarity search over code chunks."""
+        """Hybrid search over code chunks: vector + BM25, fused with RRF.
+
+        Reciprocal-rank fusion keeps the two channels' incompatible scores
+        comparable; a chunk whose symbol name literally appears in the query
+        gets a hard boost so exact lookups can't be buried by fuzzier hits.
+        """
         embedding = self.embedder.embed_one(query)
         if self._chroma:
-            hits = self._chroma.query("chunks", embedding, n_results)
+            vector_hits = self._chroma.query("chunks", embedding, n_results)
         else:
-            hits = self._brute_force(ChunkRecord, embedding, n_results)
-        return self._hydrate_chunks(hits)
+            vector_hits = self._brute_force(ChunkRecord, embedding, n_results)
+        lexical_ids = self._lexical_search(query, n_results)
+        if not lexical_ids:
+            return self._hydrate_chunks(vector_hits)
+
+        k = 60  # standard RRF constant: dampens rank-1 dominance
+        fused: dict[str, float] = {}
+        for rank, (chunk_id, _sim) in enumerate(vector_hits):
+            fused[chunk_id] = fused.get(chunk_id, 0.0) + 1.0 / (k + rank + 1)
+        for rank, chunk_id in enumerate(lexical_ids):
+            fused[chunk_id] = fused.get(chunk_id, 0.0) + 1.0 / (k + rank + 1)
+        for chunk_id in self._exact_symbol_ids(query):
+            if chunk_id in fused:
+                fused[chunk_id] += 2.0 / k
+
+        top = sorted(fused.items(), key=lambda pair: pair[1], reverse=True)[:n_results]
+        best = top[0][1] if top else 1.0
+        # Normalize fused scores to [0, 1] so downstream ranking weights
+        # (similarity = 0.45) keep their meaning.
+        return self._hydrate_chunks([(cid, score / best) for cid, score in top])
 
     def _brute_force(self, model, embedding: list[float], n_results: int) -> list[tuple[str, float]]:  # noqa: ANN001
         id_column = "chunk_id" if model is ChunkRecord else "memory_id"
@@ -726,6 +845,7 @@ class Store:
             "embedding_backend": self.embedder.backend,
             "embedder_changed_from": self.embedder_changed_from,
             "vector_backend": "chromadb" if self._chroma else "sqlite",
+            "lexical_backend": "fts5" if self._fts else "none",
             "storage_bytes": storage_bytes,
             "storage_human": _human_size(storage_bytes),
         }

@@ -55,6 +55,54 @@ def test_embedder_backend_switch_is_detected(project):
     assert marker["identity"] == store.embedder.identity
 
 
+def test_hybrid_search_finds_exact_symbol(project, daemon):
+    """A query naming a function must surface it via the lexical channel."""
+    daemon.full_sync()
+    store = daemon.store
+    assert store.stats()["lexical_backend"] == "fts5"
+    chunks = store.query_chunks("format_receipt", n_results=5)
+    assert chunks, "hybrid search returned nothing"
+    assert any(c.symbol == "format_receipt" for c in chunks)
+    # The exact-symbol match must rank first (hard boost).
+    assert chunks[0].symbol == "format_receipt"
+
+
+def test_fts_rows_follow_file_lifecycle(project, daemon):
+    daemon.full_sync()
+    store = daemon.store
+    from sqlalchemy import text
+
+    def fts_count() -> int:
+        with store.engine.connect() as conn:
+            return conn.execute(text("SELECT count(*) FROM chunks_fts")).scalar() or 0
+
+    before = fts_count()
+    assert before > 0
+    # Deleting a file removes its lexical rows too.
+    files = {c.file_path for c in store.get_chunks_for_file("billing\\payments.py")} or {
+        c.file_path
+        for c in store.query_chunks("PaymentProcessor", n_results=5)
+    }
+    target = next(iter(files))
+    removed = len(store.get_chunks_for_file(target))
+    store.delete_file(target)
+    assert fts_count() == before - removed
+
+
+def test_lexical_channel_survives_reindex(project, daemon):
+    """Re-indexing a file must not duplicate its FTS rows."""
+    daemon.full_sync()
+    store = daemon.store
+    from sqlalchemy import text
+
+    with store.engine.connect() as conn:
+        before = conn.execute(text("SELECT count(*) FROM chunks_fts")).scalar()
+    daemon.full_sync(force=True)
+    with store.engine.connect() as conn:
+        after = conn.execute(text("SELECT count(*) FROM chunks_fts")).scalar()
+    assert after == before
+
+
 def test_superseded_plan_leaves_only_one_active(project):
     store = Store(project)
     store.add_memory(content="# Plan: v1\n- step", kind="plan", source="test")

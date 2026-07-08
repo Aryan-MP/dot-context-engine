@@ -230,9 +230,10 @@ Dot already works. The interesting part is where it is going:
 - **Memory graph.** Right now memories are a flat, ranked list. Next they become a graph
   with typed links (supersedes, relates-to, caused-by), so Dot can answer not just *what*
   you decided but *what replaced it, and why*. Institutional memory you can trace.
-- **Hybrid retrieval.** Semantic search is strong on intent and weak on exact names.
-  Pairing it with classic keyword scoring catches both, so looking up one specific
-  function or flag is as reliable as asking a vague question.
+- ~~**Hybrid retrieval.**~~ **Shipped.** Retrieval now fuses semantic search with
+  BM25 keyword scoring (SQLite FTS5) via reciprocal-rank fusion, with a hard boost
+  for exact symbol-name matches - looking up one specific function or flag is as
+  reliable as asking a vague question.
 
 Have a view on what matters most? [Open an issue](https://github.com/Aryan-MP/dot-context-engine/issues).
 
