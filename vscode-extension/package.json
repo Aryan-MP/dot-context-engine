@@ -1,7 +1,7 @@
 {
   "name": "dot-context-memory",
   "displayName": "Dot - AI Context Memory",
-  "description": "Give every AI tool a memory of your codebase. Injects ranked code context and captured decisions into Copilot Chat and other tools via the local Dot daemon.",
+  "description": "Plan in one AI tool, build in another. Shows the active handoff plan and captured decisions from the local Dot daemon, and injects ranked codebase context into Copilot Chat (#dotContext).",
   "version": "0.1.1",
   "publisher": "AryanMangod",
   "license": "MIT",

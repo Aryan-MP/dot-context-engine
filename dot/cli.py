@@ -34,8 +34,10 @@ app = typer.Typer(
 )
 memory_app = typer.Typer(help="Browse and manage captured decisions.", no_args_is_help=True)
 daemon_app = typer.Typer(help="Control the background daemon.", no_args_is_help=True)
+plan_app = typer.Typer(help="Work with the active handoff plan.", no_args_is_help=True)
 app.add_typer(memory_app, name="memory")
 app.add_typer(daemon_app, name="daemon")
+app.add_typer(plan_app, name="plan")
 
 # Piped/redirected output on Windows defaults to a legacy codepage (cp1252)
 # that can't encode ✓/✗ — degrade unsupported characters instead of crashing.
@@ -267,6 +269,16 @@ def init(
     copilot: bool = typer.Option(
         False, "--copilot", help="Maintain .github/copilot-instructions.md for Copilot"
     ),
+    cursor: bool | None = typer.Option(
+        None,
+        "--cursor/--no-cursor",
+        help="Register the Dot MCP server for Cursor (.cursor/mcp.json). Default: auto-detect.",
+    ),
+    agents_md: bool = typer.Option(
+        True,
+        "--agents-md/--no-agents-md",
+        help="Add a Dot section to AGENTS.md (read by Codex, Cursor, Copilot, Windsurf, …)",
+    ),
     conversations: bool = typer.Option(
         False, "--conversations",
         help="Auto-capture decisions from Claude Code session transcripts "
@@ -280,8 +292,16 @@ def init(
     config = ProjectConfig(project_root=str(root))
 
     use_claude = _detect_claude(root) if claude is None else claude
+    use_cursor = (root / ".cursor").is_dir() if cursor is None else cursor
     config.integrations = [
-        name for name, enabled in (("claude", use_claude), ("copilot", copilot)) if enabled
+        name
+        for name, enabled in (
+            ("claude", use_claude),
+            ("copilot", copilot),
+            ("cursor", use_cursor),
+            ("agents-md", agents_md),
+        )
+        if enabled
     ]
     config.capture_conversations = conversations
     config.save()
@@ -311,6 +331,16 @@ def init(
             "[yellow]![/yellow] Claude Code not detected (no .claude/, CLAUDE.md, .mcp.json, "
             "or `claude` on PATH) — run `dot init --claude` to wire it up."
         )
+    if agents_md:
+        from dot.integrations import agents_md as agents_md_integration
+
+        for action in agents_md_integration.install(config):
+            console.print(f"[green]✓[/green] {action}")
+    if use_cursor:
+        from dot.integrations import cursor as cursor_integration
+
+        for action in cursor_integration.install(config):
+            console.print(f"[green]✓[/green] {action}")
 
     if sync_now:
         if not _embedder_degraded():
@@ -352,6 +382,16 @@ def init(
     summary.add_row(
         "Copilot instructions",
         "[green]wired[/green]" if copilot else "[dim]skipped (--copilot to enable)[/dim]",
+    )
+    summary.add_row(
+        "AGENTS.md (Codex/Cursor/Windsurf/…)",
+        "[green]wired[/green]" if agents_md else "[dim]skipped[/dim]",
+    )
+    summary.add_row(
+        "Cursor MCP",
+        "[green]wired[/green] (.cursor/mcp.json)"
+        if use_cursor
+        else "[dim]skipped (--cursor to enable)[/dim]",
     )
     summary.add_row(
         "git hook",
@@ -509,6 +549,73 @@ def capture() -> None:
     )
     if result.get("errors"):
         console.print(f"[yellow]![/yellow] {result['errors']} transcript(s) failed (see daemon log)")
+
+
+@app.command()
+def handoff(
+    plan: str | None = typer.Argument(
+        None, help="The plan text. Omit to read from stdin (pipe a plan file in)."
+    ),
+    label: str = typer.Option("", "--label", help="Short label, e.g. 'billing refactor'"),
+    file: Path | None = typer.Option(None, "--file", help="Read the plan from a file"),
+) -> None:
+    """Hand off a plan so another AI tool can build from it.
+
+    The plan is stored verbatim and durably (exempt from decay); every tool
+    reading from Dot — Copilot, Cursor, a fresh Claude session — sees it as
+    the active plan until a new handoff supersedes it.
+    """
+    if file is not None:
+        content = file.read_text(encoding="utf-8", errors="replace")
+    elif plan is not None:
+        content = plan
+    elif not sys.stdin.isatty():
+        content = sys.stdin.read()
+    else:
+        console.print("[red]No plan given.[/red] Pass it as an argument, --file, or pipe it in.")
+        raise typer.Exit(1)
+    content = content.strip()
+    if len(content) < 3:
+        console.print("[red]Plan is empty — nothing handed off.[/red]")
+        raise typer.Exit(1)
+    if label:
+        content = f"# Plan: {label}\n\n{content}"
+
+    config = _load_config()
+    response = _try_api(
+        config, "POST", "/memory",
+        json={"content": content, "kind": "plan", "source": "cli-handoff"},
+    )
+    if response is None:
+        _local_daemon(config).store.add_memory(
+            content=content, kind="plan", source="cli-handoff"
+        )
+    console.print(
+        "[green]✓[/green] plan handed off — it's now the active plan for every tool "
+        "reading from Dot (supersedes any previous plan)."
+    )
+
+
+@plan_app.command("show")
+def plan_show(
+    fmt: str = typer.Option("text", "--fmt", help="text | json"),
+) -> None:
+    """Print the active handoff plan, if any."""
+    config = _load_config()
+    rows = _memory_rows(config, kind="plan", limit=1)
+    if rows is None:
+        plan = _local_daemon(config).store.latest_plan()
+        rows = [_memory_to_row(plan)] if plan else []
+    if not rows:
+        console.print("no active plan — hand one off with `dot handoff` or the dot_handoff MCP tool")
+        raise typer.Exit(1)
+    row = rows[0]
+    if fmt == "json":
+        console.print_json(json.dumps(row))
+        return
+    date = (row.get("created_at") or "")[:10]
+    console.print(f"[dim]{date} · {row['source']}[/dim]\n")
+    console.print(row["content"])
 
 
 @app.command()
@@ -814,10 +921,30 @@ def memory_pull() -> None:
 
 @memory_app.command("export")
 def memory_export(
-    output: Path = typer.Option(Path("dot-memories.json"), "--output", "-o"),
+    output: Path | None = typer.Option(None, "--output", "-o"),
+    md: bool = typer.Option(
+        False, "--md",
+        help="Write a human-readable DECISIONS.md instead of JSON. The daemon "
+        "keeps it fresh hourly once it exists — commit it to share the log.",
+    ),
 ) -> None:
-    """Export all memories as structured JSON."""
+    """Export all memories as structured JSON, or as a committable DECISIONS.md."""
     config = _load_config()
+    if md:
+        from dot.memory.decision_log import render_decision_log, write_decision_log
+
+        store = _local_daemon(config).store
+        if output is not None:
+            output.write_text(render_decision_log(store), encoding="utf-8")
+            path = output
+        else:
+            path = write_decision_log(store, config)
+        console.print(
+            f"[green]✓[/green] wrote {path} — commit it to share the decision log; "
+            "the daemon refreshes it hourly while it exists"
+        )
+        return
+    output = output or Path("dot-memories.json")
     response = _try_api(config, "GET", "/memory/export")
     if response is not None:
         payload = response.json()

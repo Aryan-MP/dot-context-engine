@@ -201,6 +201,14 @@ class Daemon:
             scheduler.add_job(
                 self.scan_conversations, "interval", minutes=10, id="scan-conversations"
             )
+        # Keep the committable decision log fresh — only when the user opted
+        # in by generating DECISIONS.md in the first place.
+        from dot.memory.decision_log import refresh_decision_log
+
+        scheduler.add_job(
+            lambda: refresh_decision_log(self.store, self.config),
+            "interval", hours=1, id="decision-log",
+        )
         scheduler.start()
         self._scheduler = scheduler
 

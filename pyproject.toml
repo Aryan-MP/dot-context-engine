@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dot-context"
 version = "0.1.0a3"
-description = "Dot - a shared, local-first memory for your AI agents. Stop re-explaining your codebase to every AI tool."
+description = "Dot - plan in one AI tool, build in another. A local-first plan & decision layer that makes your AI tools interoperable, with a shared codebase memory underneath."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

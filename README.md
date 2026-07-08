@@ -5,8 +5,9 @@
 <h1 align="center">Dot</h1>
 
 <p align="center">
-  <strong>A shared, local-first memory for your AI agents.</strong><br>
-  One brain that every tool reads from and writes to, so you never re-explain your codebase again.
+  <strong>Plan in one AI tool. Build in another. Nothing gets lost.</strong><br>
+  Dot is the local-first plan &amp; decision layer that makes your AI tools interoperable —<br>
+  with a memory of your codebase underneath, and a decision log you can actually read.
 </p>
 
 <p align="center">
@@ -19,36 +20,37 @@
 
 ---
 
-**Every agent you run is an amnesiac.**
+**Your AI tools don't talk to each other.**
 
-You run Claude Code in one terminal, Cursor in another, Copilot in your editor, and none
-of them remember anything. You explain your architecture to one, then again to the next,
-then again in a fresh chat tomorrow. Every decision you made and every reason behind it is
-gone the moment the session ends.
+You plan a feature with Claude Code. The plan is good. Then you open VS Code to build it
+with Copilot - and Copilot has never heard of it. So you re-explain. Tomorrow, a fresh
+session, you re-explain again. Every tool now ships its own memory, but each one is a
+silo: what Claude learns, Copilot will never know.
 
-Dot is the memory they are missing. It runs quietly in the background as a local daemon,
-builds a living understanding of your codebase and the decisions behind it, and serves
-that memory to **any** agent through a local REST API: one brain that every tool reads
-from and writes to. Think of it as a second brain for your agents, or a notebook that
-remembers *why*, not just *what*.
+Dot is the layer that carries your work *across* tools. A local daemon holds the active
+plan, the architectural decisions, and a ranked memory of your codebase - and every
+agent reads and writes the same store, through MCP, AGENTS.md, a VS Code extension, or
+one `curl`.
 
-**Local. Private. Model-agnostic. Open source.** No code leaves your machine - embeddings
-are generated locally with sentence-transformers, storage is SQLite + ChromaDB on disk.
+**The flagship move:** finish planning in Claude Code → the plan lands in Dot
+automatically (or via one `dot_handoff` call) → open any other tool and it starts
+building from that exact plan. No re-explaining. That's the whole point.
 
-### Why a separate memory layer?
+**Local. Private. Model-agnostic. Open source.** No code leaves your machine -
+embeddings are generated locally, storage is SQLite (+ ChromaDB) on disk.
 
-Your AI tools each have their own context window, and each one resets to zero. Dot sits
-underneath all of them:
+### What Dot gives you that per-tool memory can't
 
-- **One memory, every agent.** Claude Code, Copilot, Cursor, a CI agent, a `curl` one-liner
-  in a script - they all read the same context and write back to the same store.
-- **It remembers across sessions.** Decisions captured from a chat last night are there
-  this morning, for a *different* tool, without you re-explaining anything.
-- **It remembers *why*.** Not just code, but the architectural decisions, the rejected
-  alternatives, the "we chose X over Y because..." that normally lives only in your head.
-- **A forgetting curve keeps it sharp.** Memories decay with age but are reinforced every
-  time they are used, so what stays relevant survives and stale noise fades: spaced
-  repetition for your codebase.
+- **Cross-tool plan handoff.** A structured, durable "active plan" object that one tool
+  writes and every other tool picks up. New plan supersedes old; the handoff survives
+  restarts, sessions, and tool switches.
+- **A decision log you can read and commit.** Native tool memories are opaque blobs.
+  Dot renders yours as `DECISIONS.md` - what was decided, what was rejected, and why -
+  diffable in git, reviewable in a PR.
+- **One memory, every agent.** Claude Code, Copilot, Cursor, Codex, a CI agent, a
+  `curl` one-liner - same context, same store, kept locally.
+- **A forgetting curve keeps it sharp.** Memories decay with age but are reinforced on
+  use, so what stays relevant survives and stale noise fades. Plans never decay.
 
 ## Install
 
@@ -119,12 +121,33 @@ the core loop works. Now prove the *shared* part below.
 Anything off? `dot doctor` checks Python, the ML stack, the port, git, and the
 daemon, and tells you exactly what to fix.
 
-## One brain, every agent
+## The handoff: plan in one tool, build in another
 
-The point of Dot is that what *one* agent learns, *every* agent knows. Teach it once:
+This is the flagship flow. Plan a feature in Claude Code - Dot captures the plan
+automatically as Claude works (a `TodoWrite` hook mirrors its live todo list), or
+Claude calls `dot_handoff` explicitly when planning is done. Then, from *anywhere*:
 
 ```bash
-# Monday - while pairing with Claude Code, you record a decision:
+dot plan show           # the exact plan, verbatim - in a new terminal, tomorrow, any tool
+```
+
+Open VS Code and the extension's sidebar shows the active plan; `#dotContext` gives it
+to Copilot Chat. Cursor and Codex read it through MCP and AGENTS.md. No tool needed
+re-explaining. Handing off manually works from any shell too:
+
+```bash
+dot handoff --label "billing refactor" --file plan.md   # or pipe it in
+```
+
+A new plan supersedes the old one, plans never decay, and every tool reading from Dot
+sees the same one. That's the tool boundary crossed.
+
+## One memory, every agent
+
+Decisions work the same way - what *one* agent learns, *every* agent knows:
+
+```bash
+# Monday - while pairing with Claude Code, a decision is recorded (by the agent, or you):
 curl -X POST http://127.0.0.1:7337/memory -H 'content-type: application/json' \
   -d '{"content": "Chose Postgres advisory locks over Redis for job dedup, one less service to run", "kind": "decision"}'
 ```
@@ -135,8 +158,12 @@ curl 'http://127.0.0.1:7337/context?query=how%20do%20we%20dedup%20jobs&fmt=raw'
 # surfaces the advisory-locks decision, the reasoning, and the code around it.
 ```
 
-No re-explaining. No copy-pasting context between tools. The memory outlives the session
-and crosses the tool boundary, which is the whole idea.
+And unlike per-tool auto-memory, the log is *yours to read*:
+
+```bash
+dot memory export --md    # writes DECISIONS.md - decisions, rejected alternatives,
+                          # the active plan and its lineage. Commit it, diff it, review it.
+```
 
 ## What it looks like
 
@@ -156,12 +183,15 @@ Prerequisites from zero: [docs/foundations.md](docs/foundations.md)
 
 | command | what it does |
 |---|---|
-| `dot init` | initialize Dot in a project (+ git hook, CLAUDE.md, Claude Code hook) |
+| `dot init` | initialize Dot (+ git hook, CLAUDE.md, AGENTS.md, Cursor/Claude MCP) |
 | `dot doctor` | diagnose your setup - Python, ML stack, port, git, daemon health |
+| `dot handoff` | hand off a plan for other tools to build from |
+| `dot plan show` | print the active handoff plan |
 | `dot status` | what Dot knows about the current project |
 | `dot ask "…"` | query your codebase in natural language |
 | `dot inject [query]` | print assembled context - pipe it anywhere |
 | `dot memory list/add/export/delete` | browse and manage captured decisions |
+| `dot memory export --md` | write the committable DECISIONS.md decision log |
 | `dot memory share/pull` | share memories with your team via a committed file |
 | `dot capture` | scan Claude Code transcripts for decisions (opt-in) |
 | `dot import [file]` | import exported or team-shared memories |
@@ -189,13 +219,37 @@ POST /sync                   force re-index
 Every integration is just another agent plugging into the same brain: read context, write
 decisions back.
 
-- **Claude Code** - `dot init` adds a CLAUDE.md section and a SessionStart hook that
-  injects context at the start of every session.
+- **Claude Code** - `dot init` adds a CLAUDE.md section, a SessionStart hook that
+  injects context at the start of every session, MCP tools (`dot_context`,
+  `dot_remember`, `dot_handoff`, `dot_status`), and a TodoWrite hook that mirrors
+  Claude's live plan into Dot automatically.
 - **VS Code / Copilot** - install [Dot - AI Context Memory](https://marketplace.visualstudio.com/items?itemName=AryanMangod.dot-context-memory)
-  from the VS Code Marketplace. It shows "what Dot knows about this file" in a sidebar,
-  registers Dot as a Language Model tool for Copilot Chat (`#dotContext`), and offers
-  one-click decision capture.
+  from the VS Code Marketplace. It shows the active plan and "what Dot knows about this
+  file" in a sidebar, registers Dot as a Language Model tool for Copilot Chat
+  (`#dotContext`), and offers one-click decision capture.
+- **Cursor** - `dot init` registers the Dot MCP server in `.cursor/mcp.json`
+  (auto-detected when `.cursor/` exists, or `--cursor`).
+- **Codex / Windsurf / Aider / Zed / anything that reads AGENTS.md** - `dot init`
+  adds a Dot section to AGENTS.md teaching every agent to check the active plan,
+  pull context, and record decisions.
 - **Anything else** - `curl localhost:7337/context?query=...&fmt=raw`.
+
+## FAQ: why not just AGENTS.md + an MCP memory server?
+
+Fair question - both exist and both are good. Dot *uses* both rather than competing
+with them: `dot init` writes your AGENTS.md section, and Dot speaks MCP. What the free
+baseline doesn't give you:
+
+- **A plan handoff object.** AGENTS.md is static instructions; MCP memory servers store
+  loose facts. Neither models "here is the plan, verbatim, supersede the old one, never
+  let it decay, inject it into every tool until it's replaced."
+- **A curated, legible decision log.** Auto-memories are model-written blobs you're told
+  not to fully trust. `DECISIONS.md` is reviewable, diffable, committable.
+- **A product surface.** The VS Code sidebar shows the plan and decisions for the file
+  you're in; the daemon watches, indexes, decays, and dedupes continuously.
+
+And tools like Graphify (codebase knowledge graphs) are complementary, not competing:
+they map your *code*; Dot carries your *plans and decisions* across tools.
 
 ## Development
 
