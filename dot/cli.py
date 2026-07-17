@@ -7,6 +7,7 @@
     dot inject               print assembled context (pipe anywhere)
     dot sync                 force re-index
     dot forget "pattern"     remove memories matching a pattern
+    dot copy / dot paste     carry memories between projects, no git required
     dot dashboard            open the web UI
     dot daemon run|start|stop|install-service
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -701,6 +703,133 @@ def import_cmd(
         console.print(f"[green]✓[/green] imported {imported} memories from {source}")
     else:
         console.print(f"nothing new to import from {source}")
+
+
+@app.command()
+def copy(
+    pattern: str | None = typer.Argument(
+        None, help="Regex/substring filter on content, e.g. 'auth' or a memory topic"
+    ),
+    kind: str | None = typer.Option(
+        None, "--kind", help="Restrict to one kind (default: everything but raw conversations)"
+    ),
+    output: Path | None = typer.Option(
+        None, "--output", "-o", help="Write here instead of the shared clipboard (- for stdout)"
+    ),
+) -> None:
+    """Copy a curated slice of this project's memory to the Dot clipboard.
+
+    Writes to a machine-global file (~/.dot/clipboard.json, override with
+    DOT_HOME) — no git required. `cd` into another project and `dot paste`
+    to carry a plan, decisions, or notes across projects or sessions.
+    """
+    import httpx
+
+    config = _load_config()
+    try:
+        response = httpx.get(
+            _api_base(config) + "/memory/copy",
+            params={"pattern": pattern, "kind": kind, "write": output is None},
+            timeout=60.0,
+        )
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        response = None
+    if response is not None:
+        if response.status_code == 400:
+            console.print(f"[red]{response.json()['detail']}[/red]")
+            raise typer.Exit(1)
+        response.raise_for_status()
+        bundle = response.json()
+    else:
+        from dot.memory.portable import build_bundle
+
+        try:
+            bundle = build_bundle(_local_daemon(config).store, config, pattern=pattern, kind=kind)
+        except re.error as exc:
+            console.print(f"[red]bad pattern: {exc}[/red]")
+            raise typer.Exit(1) from exc
+        if output is None:
+            from dot.memory.portable import write_bundle
+
+            write_bundle(bundle)
+
+    count = len(bundle["memories"])
+    if count == 0:
+        console.print("[yellow]nothing matched — clipboard left untouched[/yellow]")
+        raise typer.Exit(1)
+    if output is not None and str(output) == "-":
+        console.print_json(json.dumps(bundle))
+    elif output is not None:
+        output.write_text(json.dumps(bundle, indent=2, ensure_ascii=False), encoding="utf-8")
+        console.print(f"[green]✓[/green] copied {count} memories to {output}")
+    else:
+        from dot.memory.portable import clipboard_path
+
+        console.print(
+            f"[green]✓[/green] copied {count} memories to the clipboard "
+            f"({clipboard_path()}) — `dot paste` in another project to bring them over"
+        )
+
+
+@app.command()
+def paste(
+    file: Path | None = typer.Option(
+        None, "--file", "-f", help="Read a bundle from here instead of the clipboard"
+    ),
+) -> None:
+    """Paste the last `dot copy` bundle into this project. Idempotent."""
+    import httpx
+
+    config = _load_config()
+    if file is not None:
+        from dot.memory.portable import read_bundle
+
+        try:
+            bundle = read_bundle(file)
+        except FileNotFoundError:
+            console.print(f"[red]{file} not found[/red]")
+            raise typer.Exit(1) from None
+        response = _try_api(config, "POST", "/memory/paste", json={"bundle": bundle})
+        if response is not None:
+            data = response.json()
+        else:
+            from dot.memory.portable import paste_bundle
+
+            data = {
+                "imported": paste_bundle(_local_daemon(config).store, bundle),
+                "origin_project": bundle.get("origin_project"),
+            }
+    else:
+        try:
+            response = httpx.post(_api_base(config) + "/memory/paste", timeout=60.0)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            response = None
+        if response is not None:
+            if response.status_code == 400:
+                console.print(f"[red]{response.json()['detail']}[/red]")
+                raise typer.Exit(1)
+            response.raise_for_status()
+            data = response.json()
+        else:
+            from dot.memory.portable import paste_bundle, read_bundle
+
+            try:
+                bundle = read_bundle()
+            except FileNotFoundError:
+                console.print(
+                    "[red]nothing on the clipboard[/red] — run `dot copy` in another project first"
+                )
+                raise typer.Exit(1) from None
+            data = {
+                "imported": paste_bundle(_local_daemon(config).store, bundle),
+                "origin_project": bundle.get("origin_project"),
+            }
+
+    origin = f" from {data['origin_project']}" if data.get("origin_project") else ""
+    if data["imported"]:
+        console.print(f"[green]✓[/green] pasted {data['imported']} memories{origin}")
+    else:
+        console.print(f"nothing new to paste{origin}")
 
 
 @app.command()

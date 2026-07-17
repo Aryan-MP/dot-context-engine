@@ -45,9 +45,12 @@ While working:
 - **Hand off a plan** when execution moves to another tool:
   `curl -s -X POST http://{host}:{port}/memory -H 'content-type: application/json' \\
    -d '{{"content": "<the full plan>", "kind": "plan"}}'`
+- **Bring in context copied from another project** (no shared git history
+  needed): `dot paste` imports the last `dot copy` bundle from
+  `~/.dot/clipboard.json`; idempotent, safe to call speculatively.
 
-Tools with MCP support can use the `dot` MCP server (`dot mcp`) instead:
-tools `dot_context`, `dot_remember`, `dot_note`, `dot_handoff`, `dot_status`.
+Tools with MCP support can use the `dot` MCP server (`dot mcp`) instead: tools
+`dot_context`, `dot_remember`, `dot_note`, `dot_handoff`, `dot_paste`, `dot_status`.
 """.strip()
 
 

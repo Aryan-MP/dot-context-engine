@@ -205,6 +205,7 @@ Prerequisites from zero: [docs/foundations.md](docs/foundations.md)
 | `dot memory list/add/export/delete` | browse and manage captured decisions |
 | `dot memory export --md` | write the committable DECISIONS.md decision log |
 | `dot memory share/pull` | share memories with your team via a committed file |
+| `dot copy "pattern"` / `dot paste` | carry memories between projects/machines, no git required |
 | `dot capture` | scan Claude Code transcripts for decisions (opt-in) |
 | `dot import [file]` | import exported or team-shared memories |
 | `dot sync` | force re-index |
@@ -224,6 +225,8 @@ DELETE /memory/{id}          forget
 GET  /graph?memories=true    dependency graph JSON (opt: memories linked to files)
 POST /ask                    natural-language codebase query
 POST /sync                   force re-index
+GET  /memory/copy?pattern=&kind=   curated bundle, written to the local clipboard
+POST /memory/paste           import the last copied bundle
 ```
 
 ## Integrations
@@ -233,7 +236,7 @@ decisions back.
 
 - **Claude Code** - `dot init` adds a CLAUDE.md section, a SessionStart hook that
   injects context at the start of every session, MCP tools (`dot_context`,
-  `dot_remember`, `dot_note`, `dot_handoff`, `dot_status`), and TodoWrite +
+  `dot_remember`, `dot_note`, `dot_handoff`, `dot_paste`, `dot_status`), and TodoWrite +
   ExitPlanMode hooks that mirror Claude's live plan — including approved
   plan-mode plans — into Dot automatically.
 - **VS Code / Copilot** - install [Dot - AI Context Memory](https://marketplace.visualstudio.com/items?itemName=AryanMangod.dot-context-memory)
@@ -294,9 +297,13 @@ Dot already works. The interesting part is where it is going:
   they do it on their own: when an agent finishes a task or makes a call, Dot captures
   a summary and folds it into memory and into the instruction files each tool reads at
   startup. Your agents keep their own notes, and the next session begins already knowing.
-- **Memory graph.** Right now memories are a flat, ranked list. Next they become a graph
-  with typed links (supersedes, relates-to, caused-by), so Dot can answer not just *what*
-  you decided but *what replaced it, and why*. Institutional memory you can trace.
+- **Memory graph.** Right now memories are a flat, ranked list (a lightweight `about`
+  overlay already links memories to files). Next they get typed links between each other
+  (supersedes, relates-to, caused-by), so Dot can answer not just *what* you decided but
+  *what replaced it, and why*. Institutional memory you can trace.
+- ~~**Portable context.**~~ **Shipped.** `dot copy` / `dot paste` carry a curated slice of
+  memory — a plan, decisions, notes — between projects or machines via a local clipboard
+  file, no git or shared history required.
 - ~~**Hybrid retrieval.**~~ **Shipped.** Retrieval now fuses semantic search with
   BM25 keyword scoring (SQLite FTS5) via reciprocal-rank fusion, with a hard boost
   for exact symbol-name matches - looking up one specific function or flag is as

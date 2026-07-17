@@ -9,6 +9,8 @@ Endpoints:
     GET    /graph          dependency graph as JSON
     POST   /ask            natural-language query of the codebase
     POST   /sync           force re-index
+    GET    /memory/copy    curated bundle for the `~/.dot` clipboard
+    POST   /memory/paste   import a copied bundle
     POST   /hooks/git/commit   git post-commit ping (installed by dot init)
     GET    /ui             web dashboard (when dashboard/dist is built)
 """
@@ -16,6 +18,7 @@ Endpoints:
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
@@ -58,6 +61,12 @@ class ImportIn(BaseModel):
     # Path to a local export file; None imports the project's shared
     # dot-memories.jsonl. Localhost-only API, same machine, same filesystem.
     path: str | None = None
+
+
+class PasteIn(BaseModel):
+    # Bundle to import directly (e.g. pasted by MCP tool call); None reads
+    # the machine-global clipboard file at ~/.dot/clipboard.json.
+    bundle: dict | None = None
 
 
 class AskIn(BaseModel):
@@ -188,6 +197,35 @@ def create_app(daemon: Daemon) -> FastAPI:
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"imported": imported}
+
+    @app.get("/memory/copy")
+    def copy_memories(
+        pattern: str | None = Query(None, description="Regex/substring filter on content"),
+        kind: str | None = Query(None, description="Restrict to one kind"),
+        write: bool = Query(True, description="Also write the bundle to ~/.dot/clipboard.json"),
+    ) -> dict:
+        from dot.memory.portable import build_bundle, write_bundle
+
+        try:
+            bundle = build_bundle(daemon.store, daemon.config, pattern=pattern, kind=kind)
+        except re.error as exc:
+            raise HTTPException(400, f"bad pattern: {exc}") from exc
+        if write:
+            write_bundle(bundle)
+        return bundle
+
+    @app.post("/memory/paste")
+    def paste_memories(body: PasteIn | None = None) -> dict:
+        from dot.memory.portable import paste_bundle, read_bundle
+
+        bundle = body.bundle if body and body.bundle else None
+        if bundle is None:
+            try:
+                bundle = read_bundle()
+            except FileNotFoundError as exc:
+                raise HTTPException(400, "nothing on the clipboard — run `dot copy` first") from exc
+        imported = paste_bundle(daemon.store, bundle)
+        return {"imported": imported, "origin_project": bundle.get("origin_project")}
 
     @app.post("/memory/{memory_id}/share")
     def share_memory(memory_id: str) -> dict:

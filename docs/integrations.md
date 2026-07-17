@@ -11,7 +11,8 @@ directory, CLAUDE.md, or .mcp.json - force with `--claude`):
   Claude native tools: `dot_context` (retrieve ranked context),
   `dot_remember` (record a decision, optionally `share: true` for the team),
   `dot_note` (leave an agent note for whoever picks the work up next),
-  `dot_handoff` (hand a plan to another tool), and `dot_status`. When a daemon
+  `dot_handoff` (hand a plan to another tool), `dot_paste` (pull in a
+  `dot copy` bundle from another project), and `dot_status`. When a daemon
   is running, these tools read and write *through* it, so anything recorded is
   visible to every other tool instantly — no restart
 - a **CLAUDE.md section** telling Claude how to query Dot's REST API
@@ -38,6 +39,26 @@ plan back. Everything human-readable that Dot knows can also be exported as a
 committable log: `dot memory export --md` writes `DECISIONS.md` (decisions,
 rejected alternatives, the active plan and its superseded lineage); while that
 file exists, the daemon refreshes it hourly.
+
+### Cross-project copy/paste
+
+`dot handoff` moves a plan between tools *in the same project*. `dot copy` /
+`dot paste` move memory *between projects or machines*, with no shared git
+history required:
+
+```bash
+cd ~/work/service-a
+dot copy auth              # bundle memories matching "auth" (default: everything but conversation)
+
+cd ~/work/service-b
+dot paste                   # imports the bundle; idempotent, safe to re-run
+```
+
+The bundle is written to `~/.dot/clipboard.json` (override with `DOT_HOME`),
+so `dot copy` in one terminal and `dot paste` in another just works, no file
+path to remember. Pass `--kind`/a pattern to `dot copy` to curate, or
+`--output -` to pipe the bundle (e.g. to `scp` it to another machine and
+`dot paste --file`). The `dot_paste` MCP tool gives an agent the same pull.
 
 Manual usage inside any session:
 

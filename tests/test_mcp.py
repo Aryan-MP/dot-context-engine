@@ -23,7 +23,9 @@ def test_tools_list(daemon):
     server = McpServer(daemon.config.project_root)
     response = _call(server, "tools/list")
     names = {tool["name"] for tool in response["result"]["tools"]}
-    assert names == {"dot_context", "dot_remember", "dot_note", "dot_handoff", "dot_status"}
+    assert names == {
+        "dot_context", "dot_remember", "dot_note", "dot_handoff", "dot_paste", "dot_status",
+    }
     for tool in response["result"]["tools"]:
         assert tool["inputSchema"]["type"] == "object"
 
@@ -87,6 +89,36 @@ def test_tool_handoff_stores_durable_plan(daemon):
     # Plans are exempt from decay-pruning.
     daemon.store.prune_decayed()
     assert len(daemon.store.list_memories(kind="plan")) == 1
+
+
+def test_tool_paste_empty_clipboard(daemon, monkeypatch, tmp_path):
+    monkeypatch.setenv("DOT_HOME", str(tmp_path))
+    server = McpServer(daemon.config.project_root)
+    response = _call(server, "tools/call", {"name": "dot_paste", "arguments": {}})
+    assert response["result"]["isError"] is False
+    assert "Nothing on the clipboard" in response["result"]["content"][0]["text"]
+
+
+def test_tool_paste_roundtrip(daemon, tmp_path_factory, monkeypatch, tmp_path):
+    monkeypatch.setenv("DOT_HOME", str(tmp_path))
+    from dot.config import ProjectConfig
+    from dot.memory.portable import build_bundle, write_bundle
+
+    other_root = tmp_path_factory.mktemp("other-project")
+    other_config = ProjectConfig(project_root=str(other_root))
+    other_config.save()
+    from dot.daemon import Daemon
+
+    other = Daemon(other_config)
+    other.store.add_memory("Chose Redis for the session cache", kind="decision")
+    write_bundle(build_bundle(other.store, other_config))
+
+    server = McpServer(daemon.config.project_root)
+    response = _call(server, "tools/call", {"name": "dot_paste", "arguments": {}})
+    text = response["result"]["content"][0]["text"]
+    assert "Pasted 1 memories" in text
+    assert other_config.project_name in text
+    assert any("Redis" in m.content for m in daemon.store.list_memories(kind="decision"))
 
 
 def test_unknown_tool_and_method(daemon):

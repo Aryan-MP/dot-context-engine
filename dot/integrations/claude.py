@@ -23,14 +23,16 @@ CLAUDE_MD_TEMPLATE = """
 
 This project runs [Dot](https://github.com/Aryan-MP/dot-context-engine),
 a local context daemon. Prefer the MCP tools (dot_context, dot_remember,
-dot_note, dot_handoff, dot_status) when available; the REST API works from
-any shell:
+dot_note, dot_handoff, dot_paste, dot_status) when available; the REST API
+works from any shell:
 
 - `curl 'http://{host}:{port}/context?query=<your question>&fmt=claude'`
 - `curl 'http://{host}:{port}/memory'` — captured architectural decisions
 - `dot add "<decision>" --as claude-code` — record a new decision
 - `dot note "<note>" --as claude-code` — leave working context for the next
   agent/session (gotchas, half-done state)
+- `dot paste` — bring in context copied from another project (dot_paste MCP
+  tool does the same); safe to call speculatively, it's a no-op if empty
 
 Record significant architectural decisions to Dot when you make them. When you
 finish planning and execution moves to another tool, call dot_handoff with the

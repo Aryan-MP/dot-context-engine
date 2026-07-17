@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Portable context: `dot copy` / `dot paste`
+
+- New `dot copy [pattern]` / `dot paste` commands: carry a curated slice of
+  memory (a plan, decisions, agent notes) between projects or machines
+  without a shared git history. Writes to a machine-global clipboard file
+  (`~/.dot/clipboard.json`, override with `DOT_HOME`) so `dot copy` in one
+  project and `dot paste` in another just works — no file path to pass
+  around. `--kind`/a content pattern curate what's copied (raw mined
+  conversations are excluded by default); `--output`/`--file` support piping
+  a bundle to another machine.
+- New `GET /memory/copy` and `POST /memory/paste` API endpoints, and a
+  `dot_paste` MCP tool so an agent can pull in copied context on its own.
+- Reuses the same content-addressed, idempotent import path as
+  `dot memory share`/`pull` — pasting the same bundle twice is a no-op.
+
 ### Plan mode is now truly captured
 
 - New `ExitPlanMode` PostToolUse hook (`dot hook-plan`): approving a plan in

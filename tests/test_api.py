@@ -90,3 +90,31 @@ def test_ask(client):
 def test_sync(client):
     response = client.post("/sync", json={"force": False})
     assert response.status_code == 202
+
+
+def test_copy_paste_via_api(client, daemon, monkeypatch, tmp_path):
+    monkeypatch.setenv("DOT_HOME", str(tmp_path))
+    daemon.store.add_memory("Chose Redis for the session cache", kind="decision")
+
+    copied = client.get("/memory/copy")
+    assert copied.status_code == 200
+    assert (tmp_path / "clipboard.json").exists()
+    assert any("Redis" in m["content"] for m in copied.json()["memories"])
+
+    pasted = client.post("/memory/paste")
+    assert pasted.status_code == 200
+    body = pasted.json()
+    assert body["imported"] == 0  # already in this same store
+    assert body["origin_project"] == daemon.config.project_name
+
+
+def test_paste_without_clipboard_is_400(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("DOT_HOME", str(tmp_path))
+    response = client.post("/memory/paste")
+    assert response.status_code == 400
+
+
+def test_copy_bad_pattern_is_400(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("DOT_HOME", str(tmp_path))
+    response = client.get("/memory/copy", params={"pattern": "("})
+    assert response.status_code == 400
