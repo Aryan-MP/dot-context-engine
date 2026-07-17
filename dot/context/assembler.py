@@ -101,6 +101,14 @@ class ContextAssembler:
             if prof.include_decisions
             else []
         )
+        # Agent notes are session-scoped working context ("resume at api.py"),
+        # so the freshest ones matter even when they don't match the query.
+        if prof.include_decisions:
+            seen = {m.memory_id for m in decisions}
+            decisions.extend(
+                m for m in self.store.list_memories(kind="agent_note", limit=3)
+                if m.memory_id not in seen
+            )
         plan = self.store.latest_plan() if prof.include_decisions else None
         plans = [plan] if plan else []
 

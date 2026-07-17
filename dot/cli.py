@@ -7,6 +7,7 @@
     dot inject               print assembled context (pipe anywhere)
     dot sync                 force re-index
     dot forget "pattern"     remove memories matching a pattern
+    dot copy / dot paste     carry memories between projects, no git required
     dot dashboard            open the web UI
     dot daemon run|start|stop|install-service
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -704,6 +706,133 @@ def import_cmd(
 
 
 @app.command()
+def copy(
+    pattern: str | None = typer.Argument(
+        None, help="Regex/substring filter on content, e.g. 'auth' or a memory topic"
+    ),
+    kind: str | None = typer.Option(
+        None, "--kind", help="Restrict to one kind (default: everything but raw conversations)"
+    ),
+    output: Path | None = typer.Option(
+        None, "--output", "-o", help="Write here instead of the shared clipboard (- for stdout)"
+    ),
+) -> None:
+    """Copy a curated slice of this project's memory to the Dot clipboard.
+
+    Writes to a machine-global file (~/.dot/clipboard.json, override with
+    DOT_HOME) — no git required. `cd` into another project and `dot paste`
+    to carry a plan, decisions, or notes across projects or sessions.
+    """
+    import httpx
+
+    config = _load_config()
+    try:
+        response = httpx.get(
+            _api_base(config) + "/memory/copy",
+            params={"pattern": pattern, "kind": kind, "write": output is None},
+            timeout=60.0,
+        )
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        response = None
+    if response is not None:
+        if response.status_code == 400:
+            console.print(f"[red]{response.json()['detail']}[/red]")
+            raise typer.Exit(1)
+        response.raise_for_status()
+        bundle = response.json()
+    else:
+        from dot.memory.portable import build_bundle
+
+        try:
+            bundle = build_bundle(_local_daemon(config).store, config, pattern=pattern, kind=kind)
+        except re.error as exc:
+            console.print(f"[red]bad pattern: {exc}[/red]")
+            raise typer.Exit(1) from exc
+        if output is None:
+            from dot.memory.portable import write_bundle
+
+            write_bundle(bundle)
+
+    count = len(bundle["memories"])
+    if count == 0:
+        console.print("[yellow]nothing matched — clipboard left untouched[/yellow]")
+        raise typer.Exit(1)
+    if output is not None and str(output) == "-":
+        console.print_json(json.dumps(bundle))
+    elif output is not None:
+        output.write_text(json.dumps(bundle, indent=2, ensure_ascii=False), encoding="utf-8")
+        console.print(f"[green]✓[/green] copied {count} memories to {output}")
+    else:
+        from dot.memory.portable import clipboard_path
+
+        console.print(
+            f"[green]✓[/green] copied {count} memories to the clipboard "
+            f"({clipboard_path()}) — `dot paste` in another project to bring them over"
+        )
+
+
+@app.command()
+def paste(
+    file: Path | None = typer.Option(
+        None, "--file", "-f", help="Read a bundle from here instead of the clipboard"
+    ),
+) -> None:
+    """Paste the last `dot copy` bundle into this project. Idempotent."""
+    import httpx
+
+    config = _load_config()
+    if file is not None:
+        from dot.memory.portable import read_bundle
+
+        try:
+            bundle = read_bundle(file)
+        except FileNotFoundError:
+            console.print(f"[red]{file} not found[/red]")
+            raise typer.Exit(1) from None
+        response = _try_api(config, "POST", "/memory/paste", json={"bundle": bundle})
+        if response is not None:
+            data = response.json()
+        else:
+            from dot.memory.portable import paste_bundle
+
+            data = {
+                "imported": paste_bundle(_local_daemon(config).store, bundle),
+                "origin_project": bundle.get("origin_project"),
+            }
+    else:
+        try:
+            response = httpx.post(_api_base(config) + "/memory/paste", timeout=60.0)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            response = None
+        if response is not None:
+            if response.status_code == 400:
+                console.print(f"[red]{response.json()['detail']}[/red]")
+                raise typer.Exit(1)
+            response.raise_for_status()
+            data = response.json()
+        else:
+            from dot.memory.portable import paste_bundle, read_bundle
+
+            try:
+                bundle = read_bundle()
+            except FileNotFoundError:
+                console.print(
+                    "[red]nothing on the clipboard[/red] — run `dot copy` in another project first"
+                )
+                raise typer.Exit(1) from None
+            data = {
+                "imported": paste_bundle(_local_daemon(config).store, bundle),
+                "origin_project": bundle.get("origin_project"),
+            }
+
+    origin = f" from {data['origin_project']}" if data.get("origin_project") else ""
+    if data["imported"]:
+        console.print(f"[green]✓[/green] pasted {data['imported']} memories{origin}")
+    else:
+        console.print(f"nothing new to paste{origin}")
+
+
+@app.command()
 def mcp(
     project: Path | None = typer.Option(None, "--project", help="Project root"),
 ) -> None:
@@ -742,7 +871,38 @@ def hook_todo(
     if not lines:
         return
     content = "# Plan (live, from Claude Code)\n\n" + "\n".join(lines)
+    _hook_post_plan(project, content, source="claude-code-todo")
 
+
+@app.command("hook-plan", hidden=True)
+def hook_plan(
+    project: Path | None = typer.Option(None, "--project", help="Project root"),
+) -> None:
+    """PostToolUse(ExitPlanMode) hook: record the approved plan-mode plan.
+
+    Plan mode never calls TodoWrite, so without this hook a plan written in
+    Claude Code's plan mode would never reach Dot. Reads the hook payload
+    (JSON) on stdin; the plan text is in tool_input.plan. Best-effort and
+    non-blocking, like hook-todo.
+    """
+    raw = sys.stdin.read()
+    try:
+        payload = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        return
+    plan = ((payload.get("tool_input") or {}).get("plan") or "").strip()
+    if len(plan) < 3:
+        return
+    content = "# Plan (from Claude Code plan mode)\n\n" + plan
+    _hook_post_plan(project, content, source="claude-code-plan-mode")
+
+
+def _hook_post_plan(project: Path | None, content: str, source: str) -> None:
+    """Post a captured plan through a running daemon; skip quietly otherwise.
+
+    Recording only through the daemon (warm embedder, single writer) keeps
+    hooks fast. If nothing's up, manual handoff still covers it.
+    """
     root = project or find_project_root()
     if root is None:
         return
@@ -750,8 +910,6 @@ def hook_todo(
     if not config.dot_dir.exists():
         return
 
-    # Record only through a running daemon (warm embedder, single writer) so the
-    # hook stays fast. If nothing's up, skip — manual handoff still covers it.
     from dot.daemon import read_pid_file
 
     info = read_pid_file(config)
@@ -761,7 +919,7 @@ def hook_todo(
     try:
         httpx.post(
             f"http://{config.api_host}:{port}/memory",
-            json={"content": content, "kind": "plan", "source": "claude-code-todo"},
+            json={"content": content, "kind": "plan", "source": source},
             timeout=5.0,
         )
     except Exception:  # noqa: BLE001 -- a hook must never break the tool that calls it
@@ -787,7 +945,7 @@ def dashboard() -> None:
 # ----------------------------------------------------------------------
 @memory_app.command("list")
 def memory_list(
-    kind: str | None = typer.Option(None, help="decision | rejected | action_item | note"),
+    kind: str | None = typer.Option(None, help="decision | rejected | action_item | note | agent_note"),
     query: str | None = typer.Option(None, "--query", "-q", help="Semantic search"),
     limit: int = typer.Option(20, help="Max results"),
 ) -> None:
@@ -818,24 +976,18 @@ def memory_list(
     console.print(table)
 
 
-@memory_app.command("add")
-def memory_add(
-    content: str = typer.Argument(..., help="The decision/note to remember"),
-    kind: str = typer.Option("decision", help="decision | rejected | action_item | note"),
-    file: str = typer.Option("", "--file", help="Related file path"),
-    tag: list[str] = typer.Option([], "--tag", help="Tags (repeatable)"),
-    share: bool = typer.Option(
-        False, "--share", help="Also append to dot-memories.jsonl so teammates get it"
-    ),
+def _capture_memory(
+    content: str, kind: str, source: str, file: str = "", tags: list[str] | None = None,
+    share: bool = False,
 ) -> None:
-    """Capture a decision manually."""
+    """Record one memory through the daemon (or local store) and print the result."""
     from dot.config import SHARED_MEMORIES_FILE
 
     config = _load_config()
     response = _try_api(
         config, "POST", "/memory",
-        json={"content": content, "kind": kind, "source": "manual",
-              "file_path": file, "tags": tag, "share": share},
+        json={"content": content, "kind": kind, "source": source,
+              "file_path": file, "tags": tags or [], "share": share},
     )
     if response is not None:
         data = response.json()
@@ -845,7 +997,7 @@ def memory_add(
         from dot.memory.shared import export_memory
 
         memory = _local_daemon(config).store.add_memory(
-            content=content, kind=kind, source="manual", file_path=file, tags=tag
+            content=content, kind=kind, source=source, file_path=file, tags=tags or []
         )
         console.print(f"[green]✓[/green] captured {memory.memory_id[:8]} ({kind})")
         shared = share and export_memory(config, memory)
@@ -854,6 +1006,64 @@ def memory_add(
             f"[green]✓[/green] shared — commit [bold]{SHARED_MEMORIES_FILE}[/bold] "
             "to publish it to your team"
         )
+
+
+@memory_app.command("add")
+def memory_add(
+    content: str = typer.Argument(..., help="The decision/note to remember"),
+    kind: str = typer.Option("decision", help="decision | rejected | action_item | note | agent_note"),
+    file: str = typer.Option("", "--file", help="Related file path"),
+    tag: list[str] = typer.Option([], "--tag", help="Tags (repeatable)"),
+    share: bool = typer.Option(
+        False, "--share", help="Also append to dot-memories.jsonl so teammates get it"
+    ),
+) -> None:
+    """Capture a decision manually."""
+    _capture_memory(content, kind=kind, source="manual", file=file, tags=tag, share=share)
+
+
+@app.command("add")
+def add(
+    content: str = typer.Argument(..., help="What was decided, and why"),
+    kind: str = typer.Option(
+        "decision", help="decision | rejected | action_item | note | agent_note"
+    ),
+    source: str = typer.Option(
+        "manual", "--as", "--source",
+        help="Who is recording this, e.g. 'cursor', 'copilot', 'ci' — shows up as provenance",
+    ),
+    file: str = typer.Option("", "--file", help="Related file path"),
+    tag: list[str] = typer.Option([], "--tag", help="Tags (repeatable)"),
+    share: bool = typer.Option(
+        False, "--share", help="Also append to dot-memories.jsonl so teammates get it"
+    ),
+) -> None:
+    """Record a decision — the one-word front door, for humans and agents alike.
+
+    Any tool that can run a shell command can write to Dot's shared memory:
+    `dot add "chose SQLite over Postgres: zero-config local-first" --as cursor`.
+    """
+    _capture_memory(content, kind=kind, source=source, file=file, tags=tag, share=share)
+
+
+@app.command("note")
+def note(
+    content: str = typer.Argument(..., help="The note to leave for other agents/sessions"),
+    source: str = typer.Option(
+        "agent", "--as", "--source",
+        help="Which agent/tool is writing, e.g. 'claude-code', 'cursor', 'copilot'",
+    ),
+    file: str = typer.Option("", "--file", help="Related file path"),
+    share: bool = typer.Option(False, "--share", help="Also share via dot-memories.jsonl"),
+) -> None:
+    """Leave an agent note: working context for the next agent or session.
+
+    Agent notes get their own section in assembled context and DECISIONS.md —
+    observations, gotchas, and state ("tests fail without the daemon up",
+    "auth refactor half-done, resume at api.py") that aren't decisions but
+    save the next agent from rediscovering them.
+    """
+    _capture_memory(content, kind="agent_note", source=source, file=file, share=share)
 
 
 @memory_app.command("share")

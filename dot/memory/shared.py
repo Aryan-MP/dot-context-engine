@@ -116,7 +116,7 @@ def _parse_jsonl(path) -> list[dict]:
     return records
 
 
-def import_records(store: Store, records: list[dict]) -> int:
+def import_records(store: Store, records: list[dict], provenance_tag: str = "shared") -> int:
     """Idempotently add memory records to the local store."""
     existing = store.existing_memory_ids()
     imported = 0
@@ -141,8 +141,8 @@ def import_records(store: Store, records: list[dict]) -> int:
         author = record.get("author")
         if author and f"author:{author}" not in tags:
             tags.append(f"author:{author}")
-        if "shared" not in tags:
-            tags.append("shared")
+        if provenance_tag and provenance_tag not in tags:
+            tags.append(provenance_tag)
 
         store.add_memory(
             content=content,

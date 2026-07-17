@@ -798,14 +798,20 @@ class Store:
     # ------------------------------------------------------------------
     # Graph + stats
     # ------------------------------------------------------------------
-    def dependency_graph(self) -> dict:
-        """Dependency graph as {nodes: [...], edges: [...]} JSON."""
+    def dependency_graph(self, include_memories: bool = False) -> dict:
+        """Dependency graph as {nodes: [...], edges: [...]} JSON.
+
+        With ``include_memories``, decisions/notes/plans join the graph as
+        nodes, linked to the file they were recorded against — so "what do we
+        know about this file" is one hop, not a separate query.
+        """
         with self.session() as session:
             files = session.scalars(select(FileRecord)).all()
             edges = session.scalars(select(DependencyEdge)).all()
         nodes = [
             {
                 "id": record.file_path,
+                "type": "file",
                 "language": record.language,
                 "edit_count": record.edit_count,
                 "last_modified": record.last_modified.isoformat(),
@@ -821,9 +827,43 @@ class Store:
                 {
                     "source": edge.source_file,
                     "target": target or edge.target_module,
+                    "kind": "imports",
                     "internal": target is not None,
                 }
             )
+        if include_memories:
+            # File paths are stored with OS-native separators; memories may
+            # record them with either style. Normalize for the lookup.
+            normalized_index = {p.replace("\\", "/"): p for p in path_index}
+            for memory in self.list_memories(limit=1000):
+                node_id = f"memory:{memory.memory_id}"
+                first_line = next(
+                    (line.strip() for line in memory.content.splitlines() if line.strip()), ""
+                )
+                nodes.append(
+                    {
+                        "id": node_id,
+                        "type": "memory",
+                        "kind": memory.kind,
+                        "label": first_line[:120],
+                        "source": memory.source,
+                        "created_at": memory.created_at.isoformat()
+                        if memory.created_at
+                        else None,
+                    }
+                )
+                target_file = normalized_index.get(
+                    (memory.file_path or "").replace("\\", "/")
+                )
+                if target_file:
+                    resolved_edges.append(
+                        {
+                            "source": node_id,
+                            "target": target_file,
+                            "kind": "about",
+                            "internal": True,
+                        }
+                    )
         return {"nodes": nodes, "edges": resolved_edges}
 
     def stats(self) -> dict:

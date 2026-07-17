@@ -1,5 +1,55 @@
 # Changelog
 
+## Unreleased
+
+### Portable context: `dot copy` / `dot paste`
+
+- New `dot copy [pattern]` / `dot paste` commands: carry a curated slice of
+  memory (a plan, decisions, agent notes) between projects or machines
+  without a shared git history. Writes to a machine-global clipboard file
+  (`~/.dot/clipboard.json`, override with `DOT_HOME`) so `dot copy` in one
+  project and `dot paste` in another just works — no file path to pass
+  around. `--kind`/a content pattern curate what's copied (raw mined
+  conversations are excluded by default); `--output`/`--file` support piping
+  a bundle to another machine.
+- New `GET /memory/copy` and `POST /memory/paste` API endpoints, and a
+  `dot_paste` MCP tool so an agent can pull in copied context on its own.
+- Reuses the same content-addressed, idempotent import path as
+  `dot memory share`/`pull` — pasting the same bundle twice is a no-op.
+
+### Plan mode is now truly captured
+
+- New `ExitPlanMode` PostToolUse hook (`dot hook-plan`): approving a plan in
+  Claude Code's **plan mode** records it as the active handoff plan. Previously
+  only the `TodoWrite` hook existed, and plan mode never calls TodoWrite — so
+  "plan in Claude, build elsewhere" silently lost plan-mode plans.
+- `dot init` now *merges* missing capture hooks into an existing
+  `.claude/settings.json` instead of skipping when `PostToolUse` already
+  exists — re-run it once to upgrade older installs.
+
+### Agent notes + the one-word front door
+
+- `dot add "…" --as <tool>` — top-level decision capture with provenance, so
+  any agent or script can write to the shared memory with one word.
+- `dot note "…" --as <tool>` — a new `agent_note` memory kind: working context
+  (gotchas, half-done state) for whoever picks the work up next. Notes get
+  their own **Agent notes** section in assembled context (all formats) and in
+  DECISIONS.md, and the freshest notes are always included even when they
+  don't match the query.
+- New `dot_note` MCP tool; `dot_remember` accepts `kind: agent_note`.
+- AGENTS.md and CLAUDE.md templates teach agents `dot add` / `dot note`.
+
+### Graph
+
+- `GET /graph?memories=true` overlays memories as nodes linked to the files
+  they were recorded against (`about` edges), so "what do we know about this
+  file" is one hop. File-path matching is separator-agnostic.
+
+### Docs
+
+- New [Try it walkthrough](docs/walkthrough.md): one feature, three tools,
+  every headline capability exercised in ~15 minutes.
+
 ## 0.1.0 — 2026-07-08
 
 First stable release. Dot is now positioned around its flagship flow: **plan in

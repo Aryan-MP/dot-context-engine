@@ -62,7 +62,7 @@ TOOLS = [
                 "content": {"type": "string", "description": "What was decided, and why"},
                 "kind": {
                     "type": "string",
-                    "enum": ["decision", "rejected", "action_item", "note"],
+                    "enum": ["decision", "rejected", "action_item", "note", "agent_note"],
                     "description": "Kind of memory (default: decision)",
                 },
                 "share": {
@@ -95,6 +95,35 @@ TOOLS = [
             },
             "required": ["plan"],
         },
+    },
+    {
+        "name": "dot_note",
+        "description": (
+            "Leave an agent note: working context for whoever (or whichever "
+            "tool) picks this work up next — gotchas, half-done state, things "
+            "you discovered that aren't decisions. Notes appear in an 'Agent "
+            "notes' section of the context every tool reads."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "content": {
+                    "type": "string",
+                    "description": "The note, e.g. 'auth refactor half-done, resume at api.py'",
+                },
+            },
+            "required": ["content"],
+        },
+    },
+    {
+        "name": "dot_paste",
+        "description": (
+            "Pull in the last `dot copy` bundle — a curated slice of memory "
+            "(a plan, decisions, notes) a developer copied from another "
+            "project or session. Use when starting fresh in a project and the "
+            "user mentions context copied from elsewhere. Idempotent."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "dot_status",
@@ -186,6 +215,12 @@ class McpServer:
             return "Nothing recorded: content too short."
         return self._record(content, kind=args.get("kind", "decision"), share=bool(args.get("share")))
 
+    def tool_dot_note(self, args: dict) -> str:
+        content = args.get("content", "").strip()
+        if len(content) < 3:
+            return "Nothing recorded: note too short."
+        return self._record(content, kind="agent_note", share=False)
+
     def tool_dot_handoff(self, args: dict) -> str:
         plan = args.get("plan", "").strip()
         if len(plan) < 3:
@@ -250,6 +285,39 @@ class McpServer:
             if export_memory(config, memory):
                 message += " Shared via dot-memories.jsonl (commit it to publish to the team)."
         return message
+
+    def tool_dot_paste(self, _args: dict) -> str:
+        base = self._daemon_base()
+        if base is not None:
+            import httpx
+
+            try:
+                response = httpx.post(f"{base}/memory/paste", timeout=60.0)
+                if response.status_code == 400:
+                    return "Nothing on the clipboard — run `dot copy` in another project first."
+                if response.status_code == 200:
+                    data = response.json()
+                    origin = f" from {data['origin_project']}" if data.get("origin_project") else ""
+                    if data["imported"]:
+                        return f"Pasted {data['imported']} memories{origin}."
+                    return f"Nothing new to paste{origin}."
+                logger.warning("daemon POST /memory/paste returned %s", response.status_code)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                logger.info("daemon unreachable; pasting via local store")
+            except httpx.HTTPError:
+                logger.warning("daemon POST /memory/paste failed mid-flight", exc_info=True)
+                return "Sent it to Dot, but the daemon was slow to confirm. Check `dot memory list`."
+
+        from dot.memory.portable import paste_bundle, read_bundle
+
+        store, _assembler, _config = self._ensure_loaded()
+        try:
+            bundle = read_bundle()
+        except FileNotFoundError:
+            return "Nothing on the clipboard — run `dot copy` in another project first."
+        imported = paste_bundle(store, bundle)
+        origin = f" from {bundle.get('origin_project')}" if bundle.get("origin_project") else ""
+        return f"Pasted {imported} memories{origin}." if imported else f"Nothing new to paste{origin}."
 
     def tool_dot_status(self, _args: dict) -> str:
         base = self._daemon_base()

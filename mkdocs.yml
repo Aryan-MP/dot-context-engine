@@ -44,6 +44,7 @@ extra_css:
 nav:
   - Home: index.md
   - Getting started: getting-started.md
+  - Try it (walkthrough): walkthrough.md
   - Foundations: foundations.md
   - Internals: internals.md
   - Architecture overview: architecture.md
