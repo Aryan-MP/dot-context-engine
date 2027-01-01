@@ -24,9 +24,10 @@ writes these into the project:
 | **PostToolUse · TodoWrite** | `.claude/settings.json` | runs `dot hook-todo`, recording Claude's live todo list as the **active plan** (`kind="plan"`) every time it changes |
 | **post-commit** | `.git/hooks/` | pings `POST /hooks/git/commit` so a decision phrased in a commit message becomes a memory |
 
-The TodoWrite hook is what makes **cross-tool handoff** automatic: plan in Claude
-Code, and the plan is already in Dot for Copilot or a terminal agent to read back
-— no one has to ask Claude to "record" anything. See
+The TodoWrite hook copies Claude's todo list into Dot without anyone asking. It only
+fires where Claude Code uses the `TodoWrite` tool. Current versions turn that off by
+default in favour of `TaskCreate`/`TaskUpdate` (set `CLAUDE_CODE_ENABLE_TASKS=0` to get
+it back), so use `dot_handoff` for a **cross-tool handoff** you can rely on. See
 [Integrations](integrations.md) for the handoff flow end to end.
 
 ### The TodoWrite hook, concretely

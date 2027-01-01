@@ -17,13 +17,13 @@ directory, CLAUDE.md, or .mcp.json - force with `--claude`):
 - a **SessionStart hook** in `.claude/settings.json` that injects assembled
   context when a session begins
 - a **PostToolUse hook** on `TodoWrite` that records Claude's live plan as the
-  active handoff plan automatically — see [Hooks](hooks.md)
+  active handoff plan, where `TodoWrite` is enabled — see [Hooks](hooks.md)
 
 ### Cross-tool handoff
 
 Plan in Claude Code, build in another tool, without re-explaining:
 
-1. Claude plans (its `TodoWrite` list, or an explicit `dot_handoff`). The plan
+1. Claude plans and calls `dot_handoff`. The plan
    lands in Dot as `kind="plan"` — stored verbatim, durable, superseding the
    previous plan.
 2. Switch to Copilot (`#dotContext`), a terminal agent, or a fresh session.

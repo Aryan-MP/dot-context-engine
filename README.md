@@ -32,12 +32,14 @@ plan, the architectural decisions, and a ranked memory of your codebase - and ev
 agent reads and writes the same store, through MCP, AGENTS.md, a VS Code extension, or
 one `curl`.
 
-**The flagship move:** finish planning in Claude Code → the plan lands in Dot
-automatically (or via one `dot_handoff` call) → open any other tool and it starts
-building from that exact plan. No re-explaining. That's the whole point.
+**The flagship move:** finish planning in Claude Code → one `dot_handoff` call (or
+`dot handoff` in a shell) puts the plan in Dot → open any other tool and it can read
+that exact plan. No re-explaining. That's the whole point.
 
-**Local. Private. Model-agnostic. Open source.** No code leaves your machine -
-embeddings are generated locally, storage is SQLite (+ ChromaDB) on disk.
+**Local. Private. Model-agnostic. Open source.** Dot sends no code
+anywhere - embeddings are generated locally, storage is SQLite (+ ChromaDB) on disk.
+The one network call is the embedding model download (~90 MB). The AI tools that read
+from Dot still send what they read to their own providers.
 
 ### What Dot gives you that per-tool memory can't
 
@@ -49,12 +51,14 @@ embeddings are generated locally, storage is SQLite (+ ChromaDB) on disk.
   diffable in git, reviewable in a PR.
 - **One memory, every agent.** Claude Code, Copilot, Cursor, Codex, a CI agent, a
   `curl` one-liner - same context, same store, kept locally.
-- **A forgetting curve keeps it sharp.** Memories decay with age but are reinforced on
-  use, so what stays relevant survives and stale noise fades. Plans never decay.
+- **A forgetting curve keeps it sharp.** Memories lose weight with age, and use slows
+  that down. With the default 30-day half-life a memory nobody uses is archived after
+  about 130 days, one used 100 times after about 163. Plans never decay.
 
 ## Install
 
-Requires **Python 3.11+**. Everything runs locally - no account, no API key, no cloud.
+Requires **Python 3.11+**. Everything runs locally - no account, no API key, no cloud. The first index
+downloads the embedding model from Hugging Face, so that step needs a connection.
 
 ```bash
 pip install dot-context            # local semantic embeddings via ONNX, no torch
@@ -123,9 +127,8 @@ daemon, and tells you exactly what to fix.
 
 ## The handoff: plan in one tool, build in another
 
-This is the flagship flow. Plan a feature in Claude Code - Dot captures the plan
-automatically as Claude works (a `TodoWrite` hook mirrors its live todo list), or
-Claude calls `dot_handoff` explicitly when planning is done. Then, from *anywhere*:
+This is the flagship flow. Plan a feature in Claude Code and have Claude call
+`dot_handoff` when planning is done. Then, from *anywhere*:
 
 ```bash
 dot plan show           # the exact plan, verbatim - in a new terminal, tomorrow, any tool
@@ -138,6 +141,10 @@ re-explaining. Handing off manually works from any shell too:
 ```bash
 dot handoff --label "billing refactor" --file plan.md   # or pipe it in
 ```
+
+There is also a hook that copies Claude's live todo list into Dot, but it listens for
+the `TodoWrite` tool, which current Claude Code versions turn off by default in favour
+of `TaskCreate`/`TaskUpdate`. It only fires with `CLAUDE_CODE_ENABLE_TASKS=0`.
 
 A new plan supersedes the old one, plans never decay, and every tool reading from Dot
 sees the same one. That's the tool boundary crossed.
@@ -167,7 +174,8 @@ dot memory export --md    # writes DECISIONS.md - decisions, rejected alternativ
 
 ## What it looks like
 
-*(illustrations - run the Quick start above to see the real thing in under a minute)*
+*(drawn illustrations with made-up numbers, not captures - run the Quick start above to
+see the real thing)*
 
 | `dot status` | `dot dashboard` | VS Code extension |
 |---|---|---|
@@ -222,7 +230,8 @@ decisions back.
 - **Claude Code** - `dot init` adds a CLAUDE.md section, a SessionStart hook that
   injects context at the start of every session, MCP tools (`dot_context`,
   `dot_remember`, `dot_handoff`, `dot_status`), and a TodoWrite hook that mirrors
-  Claude's live plan into Dot automatically.
+  Claude's todo list into Dot (only where `TodoWrite` is enabled, see above). The hook
+  and the MCP server call `dot`, so it must be on the PATH Claude Code runs with.
 - **VS Code / Copilot** - install [Dot - AI Context Memory](https://marketplace.visualstudio.com/items?itemName=AryanMangod.dot-context-memory)
   from the VS Code Marketplace. It shows the active plan and "what Dot knows about this
   file" in a sidebar, registers Dot as a Language Model tool for Copilot Chat
@@ -257,7 +266,7 @@ they map your *code*; Dot carries your *plans and decisions* across tools.
 make install     # editable install with dev extras
 make test        # pytest
 make lint        # ruff
-make dashboard   # build the web UI into dashboard/dist (served at /ui)
+make dashboard   # build the web UI into dot/dashboard_dist (served at /ui)
 make extension   # compile the VS Code extension
 ```
 
@@ -272,6 +281,19 @@ See [docs/getting-started.md](docs/getting-started.md) for the full
 walkthrough and test experiments, [docs/internals.md](docs/internals.md)
 for the complete technical deep dive (architecture, algorithms, math, and
 trade-offs), and [docs/integrations.md](docs/integrations.md) for tool wiring.
+
+## Known limits
+
+- **No authentication.** The API listens on 127.0.0.1 only, but any program on your
+  machine can read and write it, and it does not check the `Host` header, so a
+  malicious web page could reach it through DNS rebinding.
+- **One port per project.** A second project's daemon moves to the next free port, but
+  the CLAUDE.md, AGENTS.md and SessionStart hook written by `dot init` keep the port
+  they were created with (7337). Change them by hand if `dot status` shows another port.
+- **Old decisions leave `DECISIONS.md`.** Archived memories are not rendered there; they
+  stay in `dot memory export`.
+- **Dot indexes its own files.** The CLAUDE.md and AGENTS.md sections it writes can rank
+  above your code in a small project.
 
 ## Roadmap
 
