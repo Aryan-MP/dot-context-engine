@@ -57,7 +57,7 @@ def _load_config(project: Path | None = None, require_init: bool = True) -> Proj
     if root is None:
         console.print("[red]No project found.[/red] Run inside a project, or `dot init` first.")
         raise typer.Exit(1)
-    config = ProjectConfig.load(Path(root))
+    config = ProjectConfig.load(Path(root).resolve())
     if require_init and not config.dot_dir.exists():
         console.print(f"[yellow]Dot isn't initialized in {root}.[/yellow] Run `dot init`.")
         raise typer.Exit(1)
@@ -66,6 +66,19 @@ def _load_config(project: Path | None = None, require_init: bool = True) -> Proj
 
 def _api_base(config: ProjectConfig) -> str:
     return f"http://{config.api_host}:{config.api_port}"
+
+
+def _serves_other_project(config: ProjectConfig) -> bool:
+    """True when the daemon on our port belongs to a different project.
+
+    Every project starts out on the same default port, so "something answers"
+    is not proof that it is ours. Writing there would put this project's
+    memories into someone else's store.
+    """
+    from dot.daemon import _daemon_project_root, _same_project
+
+    served = _daemon_project_root(config.api_host, config.api_port)
+    return served is not None and not _same_project(served, config.project_root)
 
 
 def _try_api(config: ProjectConfig, method: str, path: str, **kwargs):
@@ -78,6 +91,8 @@ def _try_api(config: ProjectConfig, method: str, path: str, **kwargs):
     """
     import httpx
 
+    if _serves_other_project(config):
+        return None
     kwargs.setdefault("timeout", 60.0)
     try:
         response = httpx.request(method, _api_base(config) + path, **kwargs)
@@ -666,7 +681,7 @@ def import_cmd(
     config = _load_config()
     source = "dot-memories.jsonl" if file is None else str(file)
     try:
-        response = httpx.post(
+        response = None if _serves_other_project(config) else httpx.post(
             _api_base(config) + "/memory/import",
             json={"path": str(file.resolve()) if file else None},
             timeout=60.0,
@@ -752,12 +767,15 @@ def hook_todo(
     from dot.daemon import read_pid_file
 
     info = read_pid_file(config)
-    port = info[1] if info else config.api_port
+    if info:
+        config.api_port = info[1]
+    if _serves_other_project(config):
+        return
     import httpx
 
     try:
         httpx.post(
-            f"http://{config.api_host}:{port}/memory",
+            f"{_api_base(config)}/memory",
             json={"content": content, "kind": "plan", "source": "claude-code-todo"},
             timeout=5.0,
         )
@@ -865,7 +883,7 @@ def memory_share(
 
     config = _load_config()
     try:
-        response = httpx.post(
+        response = None if _serves_other_project(config) else httpx.post(
             _api_base(config) + f"/memory/{memory_id}/share", timeout=60.0
         )
     except (httpx.ConnectError, httpx.ConnectTimeout):
