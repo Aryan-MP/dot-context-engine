@@ -87,7 +87,7 @@ markdown, or raw JSON with per-chunk score breakdowns.
 
 `dot/api.py` is a FastAPI app; `dot/daemon.py` wires watcher + scheduler +
 uvicorn into one process, manages PID files under `~/.dot/`, and can emit
-launchd/systemd user units. The built dashboard (if `dashboard/dist` exists) is
+launchd/systemd user units. The built dashboard (`dot/dashboard_dist`) is
 served at `/ui`. Everything binds to 127.0.0.1 only.
 
 ## Privacy model

@@ -14,6 +14,8 @@ Local. Private. Model-agnostic. Nothing leaves your machine.
 
 ![Dot for VS Code](https://raw.githubusercontent.com/Aryan-MP/dot-context-engine/main/docs/assets/screenshots/screenshot-extension.png)
 
+*(illustration, not a capture)*
+
 ## What it does
 
 - **"What Dot Knows" sidebar.** For the file you have open, see the related code

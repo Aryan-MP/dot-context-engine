@@ -524,7 +524,7 @@ non-destructive. Windows users run the daemon via Task Scheduler.
 | `GET /graph` | dependency graph nodes + edges |
 | `POST /sync` | trigger re-index in a background thread (returns 202) |
 | `POST /hooks/git/commit` | the git post-commit hook target; mines the latest commits |
-| `GET /ui` | the built dashboard, when `dashboard/dist` exists |
+| `GET /ui` | the built dashboard, bundled in `dot/dashboard_dist` |
 
 Design notes: formatted context responses carry the assembly time in an
 `x-dot-assembly-ms` header. CORS allows only the Vite dev server origin so
@@ -746,7 +746,7 @@ storage" row; `rm -rf .dot` removes everything and `dot sync` rebuilds it.
 | tree-sitter | Python via builtin `ast`; other languages via regex heuristics |
 | git / not a repo | decision mining and hooks disabled, with an explicit warning at init |
 | APScheduler | periodic jobs disabled, watcher and API still run |
-| dashboard not built | `/ui` returns a friendly JSON hint instead of 404 |
+| dashboard not built | `/ui` returns a short HTML hint instead of 404 |
 | daemon not running | every CLI command falls back to an in-process engine |
 | preferred port busy | next free port, persisted to project config |
 | Claude Code not installed / `capture_conversations` off | conversation capture is a silent no-op; no transcripts are read |
@@ -819,6 +819,4 @@ dot/
     mcp.py                 stdio JSON-RPC MCP server
 vscode-extension/          sidebar, LM tool, decision capture, decorations
 dashboard/                 React UI served at /ui
-dot-site/                  the product website (Astro)
-website/                   single-file landing page
 ```

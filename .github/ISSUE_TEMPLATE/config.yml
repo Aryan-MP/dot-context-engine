@@ -1,5 +1,5 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Questions and discussions
-    url: https://github.com/Aryan-MP/dot-context-engine/discussions
-    about: Ask questions, share ideas, or show off your Dot setup.
+  - name: Documentation
+    url: https://aryan-mp.github.io/dot-context-engine/
+    about: Setup, internals and troubleshooting.

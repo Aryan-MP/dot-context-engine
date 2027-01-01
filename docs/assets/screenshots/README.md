@@ -1,6 +1,7 @@
-# Screenshots
+# Illustrations
 
-This directory contains screenshots and demo assets used in the README and documentation.
+These images are drawn by a script. They are illustrations, not captures of the
+running product, and the numbers in them are made up.
 
 ## Assets
 
