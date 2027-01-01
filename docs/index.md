@@ -13,7 +13,7 @@ Local. Private. Model-agnostic. Your code never leaves your machine.
 
 - **[Getting started](getting-started.md)**
 
-    Install, initialize a project, and verify every feature with twelve
+    Install, initialize a project, and verify every feature with thirteen
     hands-on experiments. The practical path.
 
 - **[Foundations](foundations.md)**
@@ -38,7 +38,7 @@ Local. Private. Model-agnostic. Your code never leaves your machine.
 ## The product in one minute
 
 ```bash
-pip install -e ".[ml]"     # from a clone; not on PyPI yet
+pip install dot-context     # Python 3.11+
 
 cd your-project
 dot init                    # index code, mine decisions from git history
@@ -54,5 +54,4 @@ knowing your code, your conventions, and the reasons behind them.
 ## Quick links
 
 - [GitHub repository](https://github.com/Aryan-MP/dot-context-engine)
-- [Product website](https://dot-context-engine.vercel.app)
 - [Architecture overview](architecture.md) for a shorter tour than internals

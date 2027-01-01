@@ -3,6 +3,7 @@ import json
 from typer.testing import CliRunner
 
 from dot.cli import app
+from dot.config import ProjectConfig
 
 runner = CliRunner()
 
@@ -63,3 +64,13 @@ def test_init_warns_without_git(tmp_path):
     result = runner.invoke(app, ["init", str(tmp_path)])
     assert result.exit_code == 0, result.output
     assert "no git repository found" in result.output
+
+
+def test_reinit_keeps_existing_settings(tmp_path):
+    """Re-running init must not reset the port a running daemon was moved to."""
+    config = ProjectConfig(project_root=str(tmp_path), api_port=7399, token_budget=1234)
+    config.save()
+    result = runner.invoke(app, ["init", str(tmp_path), "--no-sync", "--no-claude"])
+    assert result.exit_code == 0, result.output
+    after = ProjectConfig.load(tmp_path)
+    assert (after.api_port, after.token_budget) == (7399, 1234)

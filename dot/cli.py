@@ -22,6 +22,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from dot import DEFAULT_PORT, __version__
@@ -56,7 +57,7 @@ def _load_config(project: Path | None = None, require_init: bool = True) -> Proj
     if root is None:
         console.print("[red]No project found.[/red] Run inside a project, or `dot init` first.")
         raise typer.Exit(1)
-    config = ProjectConfig.load(Path(root))
+    config = ProjectConfig.load(Path(root).resolve())
     if require_init and not config.dot_dir.exists():
         console.print(f"[yellow]Dot isn't initialized in {root}.[/yellow] Run `dot init`.")
         raise typer.Exit(1)
@@ -65,6 +66,19 @@ def _load_config(project: Path | None = None, require_init: bool = True) -> Proj
 
 def _api_base(config: ProjectConfig) -> str:
     return f"http://{config.api_host}:{config.api_port}"
+
+
+def _serves_other_project(config: ProjectConfig) -> bool:
+    """True when the daemon on our port belongs to a different project.
+
+    Every project starts out on the same default port, so "something answers"
+    is not proof that it is ours. Writing there would put this project's
+    memories into someone else's store.
+    """
+    from dot.daemon import _daemon_project_root, _same_project
+
+    served = _daemon_project_root(config.api_host, config.api_port)
+    return served is not None and not _same_project(served, config.project_root)
 
 
 def _try_api(config: ProjectConfig, method: str, path: str, **kwargs):
@@ -77,6 +91,8 @@ def _try_api(config: ProjectConfig, method: str, path: str, **kwargs):
     """
     import httpx
 
+    if _serves_other_project(config):
+        return None
     kwargs.setdefault("timeout", 60.0)
     try:
         response = httpx.request(method, _api_base(config) + path, **kwargs)
@@ -250,8 +266,6 @@ _DEGRADED_MSG = (
 def _warn_if_degraded_embedder() -> None:
     # stderr so the warning never pollutes piped output (dot ask/inject)
     if _embedder_degraded():
-        from rich.markup import escape
-
         Console(stderr=True).print(f"[yellow]![/yellow] {escape(_DEGRADED_MSG)}")
 
 
@@ -302,7 +316,7 @@ def init(
 ) -> None:
     """Initialize Dot in a project."""
     root = path.resolve()
-    config = ProjectConfig(project_root=str(root))
+    config = ProjectConfig.load(root)  # keep port and settings when re-running init
 
     use_claude = _detect_claude(root) if claude is None else claude
     use_cursor = (root / ".cursor").is_dir() if cursor is None else cursor
@@ -438,7 +452,7 @@ def status() -> None:
     table.add_row("chunks", str(data.get("chunks")))
     table.add_row("memories", str(data.get("memories")))
     table.add_row("last indexed", str(data.get("last_indexed") or "never"))
-    table.add_row("embeddings", str(data.get("embedding_backend")))
+    table.add_row("embeddings", escape(str(data.get("embedding_backend"))))
     table.add_row("vector store", str(data.get("vector_backend")))
     if data.get("storage_human"):
         table.add_row("local storage", str(data.get("storage_human")))
@@ -446,8 +460,6 @@ def status() -> None:
         table.add_row("git branch", str(data.get("git_branch")))
     console.print(table)
     if "hash" in str(data.get("embedding_backend", "")).lower():
-        from rich.markup import escape
-
         console.print(f"[yellow]![/yellow] {escape(_DEGRADED_MSG)}")
     if data.get("embedder_changed_from"):
         console.print(
@@ -480,7 +492,7 @@ def ask(
     if isinstance(output, dict):
         console.print_json(json.dumps(output))
     else:
-        console.print(output)
+        typer.echo(output)  # code and plans contain [brackets]; no rich markup
     _warn_if_degraded_embedder()
 
 
@@ -623,24 +635,28 @@ def plan_show(
         return
     date = (row.get("created_at") or "")[:10]
     console.print(f"[dim]{date} · {row['source']}[/dim]\n")
-    console.print(row["content"])
+    typer.echo(row["content"])  # verbatim: rich would eat [x] and wrap long lines
 
 
 @app.command()
 def forget(pattern: str = typer.Argument(..., help="Regex/substring to match memories")) -> None:
     """Remove memories matching a pattern."""
+    from dot.memory.store import pattern_matcher
+
     config = _load_config()
-    rows = _memory_rows(config, limit=10_000)
+    # Archived rows too: forgetting deletes them, so the preview must show them.
+    rows = _memory_rows(config, limit=10_000, include_archived=True)
     store = None
     if rows is None:
         store = _local_daemon(config).store
-        rows = [_memory_to_row(m) for m in store.list_memories(limit=10_000)]
-    matches = [row for row in rows if pattern.lower() in row["content"].lower()]
+        rows = [_memory_to_row(m) for m in store.list_memories(limit=10_000, include_archived=True)]
+    matcher = pattern_matcher(pattern)
+    matches = [row for row in rows if matcher(row["content"])]
     if not matches:
         console.print("no matching memories")
         return
     for row in matches[:10]:
-        console.print(f"  [dim]{row['id'][:8]}[/dim] {' '.join(row['content'].split())[:90]}")
+        console.print(f"  [dim]{row['id'][:8]}[/dim] {escape(' '.join(row['content'].split())[:90])}")
     if len(matches) > 10:
         console.print(f"  … and {len(matches) - 10} more")
     if not typer.confirm(f"Delete {len(matches)} memories?"):
@@ -669,7 +685,7 @@ def import_cmd(
     config = _load_config()
     source = "dot-memories.jsonl" if file is None else str(file)
     try:
-        response = httpx.post(
+        response = None if _serves_other_project(config) else httpx.post(
             _api_base(config) + "/memory/import",
             json={"path": str(file.resolve()) if file else None},
             timeout=60.0,
@@ -714,6 +730,38 @@ def mcp(
     serve(config.project_root)
 
 
+@app.command("hook-session", hidden=True)
+def hook_session() -> None:
+    """SessionStart hook: print context from this project's running daemon.
+
+    Prints nothing when no daemon is up or another project's answers.
+    """
+    from dot.daemon import _daemon_project_root, _same_project, read_pid_file
+
+    root = find_project_root()
+    if root is None:
+        return
+    config = ProjectConfig.load(Path(root).resolve())
+    info = read_pid_file(config)
+    if info:
+        config.api_port = info[1]
+    served = _daemon_project_root(config.api_host, config.api_port)
+    if served is None or not _same_project(served, config.project_root):
+        return
+    import httpx
+
+    try:
+        response = httpx.get(
+            f"{_api_base(config)}/context",
+            params={"query": "session start", "fmt": "claude"},
+            timeout=2.0,
+        )
+        if response.status_code == 200:
+            typer.echo(response.text)
+    except Exception:  # noqa: BLE001 -- a hook must never break the tool that calls it
+        return
+
+
 @app.command("hook-todo", hidden=True)
 def hook_todo(
     project: Path | None = typer.Option(None, "--project", help="Project root"),
@@ -755,12 +803,15 @@ def hook_todo(
     from dot.daemon import read_pid_file
 
     info = read_pid_file(config)
-    port = info[1] if info else config.api_port
+    if info:
+        config.api_port = info[1]
+    if _serves_other_project(config):
+        return
     import httpx
 
     try:
         httpx.post(
-            f"http://{config.api_host}:{port}/memory",
+            f"{_api_base(config)}/memory",
             json={"content": content, "kind": "plan", "source": "claude-code-todo"},
             timeout=5.0,
         )
@@ -812,8 +863,8 @@ def memory_list(
     for row in rows:
         table.add_row(
             row["id"][:8], row["kind"],
-            " ".join(row["content"].split())[:120],
-            f"{row['weight']:.2f}", row["source"],
+            escape(" ".join(row["content"].split())[:120]),
+            f"{row['weight']:.2f}", escape(row["source"]),
         )
     console.print(table)
 
@@ -868,7 +919,7 @@ def memory_share(
 
     config = _load_config()
     try:
-        response = httpx.post(
+        response = None if _serves_other_project(config) else httpx.post(
             _api_base(config) + f"/memory/{memory_id}/share", timeout=60.0
         )
     except (httpx.ConnectError, httpx.ConnectTimeout):

@@ -110,3 +110,19 @@ def test_superseded_plan_leaves_only_one_active(project):
     active = store.list_memories(kind="plan", limit=10)
     assert len(active) == 1
     assert "v2" in active[0].content
+
+
+def test_status_does_not_report_hashing_before_the_model_loads():
+    """The model loads on first use; until then status must not claim a fallback."""
+    import importlib.util
+
+    from dot.indexer.embedder import Embedder
+
+    if importlib.util.find_spec("fastembed") is None:
+        import pytest
+
+        pytest.skip("fastembed not installed")
+    embedder = Embedder()
+    assert "hash" not in embedder.backend
+    embedder._model_failed = True
+    assert "hash" in embedder.backend

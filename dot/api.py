@@ -19,8 +19,9 @@ import logging
 import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -68,19 +69,51 @@ class SyncIn(BaseModel):
     force: bool = False
 
 
+# The dashboard dev server (vite) runs on another port; same machine only.
+DEV_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"]
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _refusal(request: Request, api_host: str) -> str | None:
+    """Why a request looks like it came from a web page elsewhere, or None.
+
+    Listening on 127.0.0.1 does not keep browsers out. With DNS rebinding a
+    page's own domain points here, which shows in Host; a plain cross-site
+    POST shows in Origin. Command-line tools send no Origin.
+    """
+    host = request.headers.get("host", "")
+    try:
+        name = urlsplit(f"//{host}").hostname
+    except ValueError:
+        name = None
+    # Listening on every interface is an explicit choice; names can't be known.
+    if api_host not in ("0.0.0.0", "::") and name not in LOCAL_HOSTS | {api_host}:
+        return "host not allowed"
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in [*DEV_ORIGINS, f"http://{host}"]:
+        return "origin not allowed"
+    return None
+
+
 def create_app(daemon: Daemon) -> FastAPI:
     app = FastAPI(
         title="Dot",
         version=__version__,
         description="Local-first AI context memory daemon",
     )
-    # The dashboard dev server (vite) runs on another port; same machine only.
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+        allow_origins=DEV_ORIGINS,
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @app.middleware("http")
+    async def local_only(request: Request, call_next):
+        reason = _refusal(request, daemon.config.api_host)
+        if reason:
+            return Response(reason, status_code=403)
+        return await call_next(request)
 
     @app.get("/status")
     def status() -> dict:

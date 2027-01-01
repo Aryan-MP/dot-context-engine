@@ -25,7 +25,6 @@ pip install -e ".[ml]"
 ```bash
 make test        # run pytest
 make lint        # run ruff
-make typecheck   # run mypy (optional)
 ```
 
 Please make sure tests pass and the code is linted before opening a PR.
@@ -44,8 +43,6 @@ tests/            # pytest suite
 vscode-extension/ # VS Code extension (TypeScript)
 dashboard/        # web UI (React + Vite)
 docs/             # MkDocs documentation
-website/          # product website
-dot-site/         # additional site assets
 ```
 
 ## How to contribute

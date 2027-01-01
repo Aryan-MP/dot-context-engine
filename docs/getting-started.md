@@ -28,14 +28,14 @@ Everything runs on your machine. Nothing is uploaded anywhere.
 You need Python 3.11 or newer. Install from PyPI:
 
 ```bash
-pip install "dot-context[ml]"     # recommended: with local embeddings
+pip install dot-context           # local semantic embeddings via ONNX
 dot --version                     # prints the installed version (also: dot version)
 ```
 
-Or the light build (no ML stack - see the note below):
+Or the full ML stack (see the note below):
 
 ```bash
-pip install dot-context
+pip install "dot-context[ml]"
 ```
 
 To hack on Dot itself, install from source in editable mode instead:
@@ -51,23 +51,22 @@ pip install -e ".[dev]"
 dot version
 ```
 
-### The ML extra (recommended)
+### The ML extra (optional)
 
-The `[ml]` extra above pulls in everything below. If you started with the
-light build, add it any time:
+If you started with the default build, you can add it any time:
 
 ```bash
 pip install "dot-context[ml]"
 ```
 
 This adds ChromaDB (a local vector database) and sentence-transformers
-(local embedding model). The first index downloads the all-MiniLM-L6-v2
+(the same embedding model on PyTorch). With either build, the first index downloads the all-MiniLM-L6-v2
 model, about 90 MB, from HuggingFace. After that, everything is offline.
 
-Without `[ml]`, Dot still works using a deterministic hashing embedder and
-SQLite vector search. That mode matches on shared words, not meaning. It is
-fine for a quick look, but semantic search is the product, so install the
-extra if you can.
+Without `[ml]`, Dot runs the same model weights through `fastembed` (ONNX) and
+searches vectors in SQLite. Only if the model can't be loaded, for example
+offline on the first run, does it fall back to a hashing embedder that matches
+shared words, not meaning. `dot status` shows which one is in use.
 
 Optional extras:
 
@@ -98,8 +97,8 @@ What init does, in order:
 5. Imports `dot-memories.jsonl` if the repo contains one (shared team
    memories, see section 5).
 6. Wires up Claude Code, but only if it detects Claude usage in the project
-   (a `.claude/` directory, a CLAUDE.md, or a `.mcp.json`). Force it with
-   `--claude`, suppress it with `--no-claude`.
+   (a `.claude/` directory, a CLAUDE.md, or a `.mcp.json`) or finds `claude`
+   on your PATH. Force it with `--claude`, suppress it with `--no-claude`.
 
 Useful flags:
 
@@ -167,7 +166,7 @@ dot status
 
 Expected: files indexed > 0, chunks > files (each file becomes several
 function/class chunks), embeddings backend shows
-`sentence-transformers/all-MiniLM-L6-v2` if you installed `[ml]`.
+`fastembed/all-MiniLM-L6-v2`, or `sentence-transformers/...` with `[ml]`.
 
 ### Experiment 2: semantic search
 
@@ -177,7 +176,7 @@ dot ask "how do we handle authentication"
 
 Expected: the files that actually implement auth, even if they never use the
 word "authentication". With the hashing fallback you will only get matches
-that share literal words; that difference is the whole argument for `[ml]`.
+that share literal words.
 
 ### Experiment 3: live file watching
 
@@ -222,7 +221,8 @@ final score, decaying with a 72 hour half-life.
 dot inject "payments" --budget 500 --fmt raw | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['tokens_used'], '<=', d['token_budget'])"
 ```
 
-Expected: tokens_used never exceeds the budget. The assembler fills the
+Expected: tokens_used stays within the budget, unless an active plan is larger
+than the budget (plans are always included in full). The assembler fills the
 budget greedily from the top-ranked chunks and reserves about 20 percent
 for decisions.
 
@@ -247,8 +247,8 @@ dot memory list      # note the weight column
 ```
 
 Expected: fresh memories weigh about 1.0. Weights halve every 30 days, but
-each time a memory is retrieved its access count rises, which pushes the
-weight back up. Memories that decay below 0.05 are archived (hidden, not
+each time a memory is retrieved its access count rises, which adds a small
+logarithmic boost. It slows decay down; it does not stop it. Memories that decay below 0.05 are archived (hidden, not
 deleted) by a background job.
 
 ### Experiment 9: multiple projects at once
@@ -401,15 +401,17 @@ What is stored, per project, inside `.dot/`:
 - **Vector index**: with ChromaDB, each chunk costs 384 floats at 4 bytes,
   about 1.5 KB, plus index overhead. In the no-ML fallback, embeddings are
   stored as JSON text in SQLite, which is fatter (roughly 8 KB per chunk),
-  another reason to install `[ml]`.
+  which is the main storage reason to install `[ml]`.
 
 Worked example: a project of 4,000 files producing 12,000 chunks lands
 around 30 to 60 MB with ChromaDB. A small project is well under 1 MB.
 `dot status` shows the exact figure on the "local storage" row.
 
-One-time global costs: the embedding model (~90 MB) lives in the HuggingFace
-cache in your home directory and is shared across all projects; PyTorch
-(pulled in by `[ml]`) is the largest install at a few hundred MB, also once.
+One-time global costs: the embedding model (~90 MB) is shared across
+all projects. `[ml]` keeps it in the HuggingFace cache in your home directory;
+the default build keeps it in your system temp folder, so the system may clear it
+and Dot will download it again (set `FASTEMBED_CACHE_PATH` to move it).
+PyTorch (pulled in by `[ml]`) is the largest install at a few hundred MB, also once.
 
 Cleanup is trivial because everything is in one folder: `rm -rf .dot`
 removes a project's entire index, and `dot sync` rebuilds it from scratch
@@ -435,7 +437,8 @@ code search.
 odd, remember the actual port is recorded in `.dot/config.json`.
 
 **Results feel keyword-ish, not semantic.** You are on the hashing fallback.
-`dot status` shows the embeddings backend; install `[ml]` and `dot sync --force`.
+`dot status` shows the embeddings backend; check `.dot/daemon.log`
+for a failed model download, restart the daemon and run `dot sync --force`.
 
 **Indexing missed a brand-new commit's decision.** The hook fires on commit;
 the scheduler also re-mines every 15 minutes. `dot sync` forces it now.
