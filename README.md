@@ -1,6 +1,9 @@
-<p align="center">
-  <img src="branding/app-icon.png" width="96" alt="Dot">
-</p>
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (max-width: 600px)" srcset="branding/banner-phone-still.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="branding/banner-still.webp">
+  <source media="(max-width: 600px)" srcset="branding/banner-phone.webp">
+  <img src="branding/banner.webp" width="100%" alt="Dot: plan in one AI coding tool, build in another. No account, no key, no cloud. Two glass discs drift apart and come back together, and glow where they overlap.">
+</picture>
 
 <h1 align="center">Dot</h1>
 
