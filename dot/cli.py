@@ -316,7 +316,7 @@ def init(
 ) -> None:
     """Initialize Dot in a project."""
     root = path.resolve()
-    config = ProjectConfig(project_root=str(root))
+    config = ProjectConfig.load(root)  # keep port and settings when re-running init
 
     use_claude = _detect_claude(root) if claude is None else claude
     use_cursor = (root / ".cursor").is_dir() if cursor is None else cursor
