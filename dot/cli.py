@@ -22,6 +22,7 @@ from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from dot import DEFAULT_PORT, __version__
@@ -250,8 +251,6 @@ _DEGRADED_MSG = (
 def _warn_if_degraded_embedder() -> None:
     # stderr so the warning never pollutes piped output (dot ask/inject)
     if _embedder_degraded():
-        from rich.markup import escape
-
         Console(stderr=True).print(f"[yellow]![/yellow] {escape(_DEGRADED_MSG)}")
 
 
@@ -438,7 +437,7 @@ def status() -> None:
     table.add_row("chunks", str(data.get("chunks")))
     table.add_row("memories", str(data.get("memories")))
     table.add_row("last indexed", str(data.get("last_indexed") or "never"))
-    table.add_row("embeddings", str(data.get("embedding_backend")))
+    table.add_row("embeddings", escape(str(data.get("embedding_backend"))))
     table.add_row("vector store", str(data.get("vector_backend")))
     if data.get("storage_human"):
         table.add_row("local storage", str(data.get("storage_human")))
@@ -446,8 +445,6 @@ def status() -> None:
         table.add_row("git branch", str(data.get("git_branch")))
     console.print(table)
     if "hash" in str(data.get("embedding_backend", "")).lower():
-        from rich.markup import escape
-
         console.print(f"[yellow]![/yellow] {escape(_DEGRADED_MSG)}")
     if data.get("embedder_changed_from"):
         console.print(
@@ -480,7 +477,7 @@ def ask(
     if isinstance(output, dict):
         console.print_json(json.dumps(output))
     else:
-        console.print(output)
+        typer.echo(output)  # code and plans contain [brackets]; no rich markup
     _warn_if_degraded_embedder()
 
 
@@ -623,7 +620,7 @@ def plan_show(
         return
     date = (row.get("created_at") or "")[:10]
     console.print(f"[dim]{date} · {row['source']}[/dim]\n")
-    console.print(row["content"])
+    typer.echo(row["content"])  # verbatim: rich would eat [x] and wrap long lines
 
 
 @app.command()
@@ -640,7 +637,7 @@ def forget(pattern: str = typer.Argument(..., help="Regex/substring to match mem
         console.print("no matching memories")
         return
     for row in matches[:10]:
-        console.print(f"  [dim]{row['id'][:8]}[/dim] {' '.join(row['content'].split())[:90]}")
+        console.print(f"  [dim]{row['id'][:8]}[/dim] {escape(' '.join(row['content'].split())[:90])}")
     if len(matches) > 10:
         console.print(f"  … and {len(matches) - 10} more")
     if not typer.confirm(f"Delete {len(matches)} memories?"):
@@ -812,8 +809,8 @@ def memory_list(
     for row in rows:
         table.add_row(
             row["id"][:8], row["kind"],
-            " ".join(row["content"].split())[:120],
-            f"{row['weight']:.2f}", row["source"],
+            escape(" ".join(row["content"].split())[:120]),
+            f"{row['weight']:.2f}", escape(row["source"]),
         )
     console.print(table)
 
