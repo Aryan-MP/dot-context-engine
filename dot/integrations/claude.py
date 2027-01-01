@@ -36,21 +36,24 @@ plan so that tool can pick it up without you re-explaining.
 """.strip()
 
 
-def _session_start_hook(host: str, port: int) -> list:
-    return [
-        {
-            "hooks": [
-                {
-                    "type": "command",
-                    "command": (
-                        f"curl -s --max-time 2 "
-                        f"'http://{host}:{port}/context?query=session%20start&fmt=claude' "
-                        "|| true"
-                    ),
-                }
-            ]
-        }
-    ]
+SESSION_HOOK = "dot hook-session"
+
+
+def _session_start_hook() -> list:
+    return [{"hooks": [{"type": "command", "command": SESSION_HOOK}]}]
+
+
+def _replace_old_session_hook(entries: list) -> bool:
+    """Swap the curl hook of earlier versions, which had the port written in
+    and so could inject another project's plan. Other hooks stay as they are."""
+    changed = False
+    for entry in entries:
+        for hook in entry.get("hooks", []):
+            command = hook.get("command", "")
+            if command.startswith("curl ") and "/context?query=session%20start&fmt=claude" in command:
+                hook["command"] = SESSION_HOOK
+                changed = True
+    return changed
 
 
 def _todo_capture_hook() -> list:
@@ -98,8 +101,11 @@ def install(config: ProjectConfig) -> list[str]:
         hooks = settings.setdefault("hooks", {})
         changed = False
         if "SessionStart" not in hooks:
-            hooks["SessionStart"] = _session_start_hook(host, port)
+            hooks["SessionStart"] = _session_start_hook()
             actions.append("added SessionStart hook to .claude/settings.json")
+            changed = True
+        elif _replace_old_session_hook(hooks["SessionStart"]):
+            actions.append("updated SessionStart hook in .claude/settings.json")
             changed = True
         if "PostToolUse" not in hooks:
             hooks["PostToolUse"] = _todo_capture_hook()

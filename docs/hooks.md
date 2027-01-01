@@ -20,7 +20,7 @@ writes these into the project:
 
 | Hook | Where | What it does |
 |------|-------|--------------|
-| **SessionStart** | `.claude/settings.json` | `curl`s `GET /context` and injects assembled context when a Claude session begins |
+| **SessionStart** | `.claude/settings.json` | `dot hook-session` reads `GET /context` from this project's daemon and injects assembled context when a Claude session begins |
 | **PostToolUse · TodoWrite** | `.claude/settings.json` | runs `dot hook-todo`, recording Claude's live todo list as the **active plan** (`kind="plan"`) every time it changes |
 | **post-commit** | `.git/hooks/` | pings `POST /hooks/git/commit` so a decision phrased in a commit message becomes a memory |
 

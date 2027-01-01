@@ -285,10 +285,9 @@ trade-offs), and [docs/integrations.md](docs/integrations.md) for tool wiring.
 ## Known limits
 
 - **No authentication.** The API listens on 127.0.0.1 only, but any program on your
-  machine can read and write it, and it does not check the `Host` header, so a
-  malicious web page could reach it through DNS rebinding.
+  machine can read and write it. Web pages are refused, by `Host` and `Origin` header.
 - **One port per project.** A second project's daemon moves to the next free port, but
-  the CLAUDE.md, AGENTS.md and SessionStart hook written by `dot init` keep the port
+  the `curl` examples that `dot init` writes to CLAUDE.md and AGENTS.md keep the port
   they were created with (7337). Change them by hand if `dot status` shows another port.
 - **Old decisions leave `DECISIONS.md`.** Archived memories are not rendered there; they
   stay in `dot memory export`.

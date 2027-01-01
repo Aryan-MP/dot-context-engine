@@ -626,7 +626,7 @@ artifacts) no user has hit yet.
 **Claude Code** (`dot/integrations/claude.py`). Three layers written by
 init when enabled: the `.mcp.json` MCP registration (primary), a CLAUDE.md
 section teaching Claude the REST endpoints (fallback and documentation),
-and a SessionStart hook in `.claude/settings.json` that curls `/context`
+and a SessionStart hook in `.claude/settings.json` that runs `dot hook-session`
 when a session begins (best-effort, two-second timeout, never blocks the
 session). Init only enables this when it detects Claude usage, or when
 forced with `--claude`.

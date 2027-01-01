@@ -730,6 +730,38 @@ def mcp(
     serve(config.project_root)
 
 
+@app.command("hook-session", hidden=True)
+def hook_session() -> None:
+    """SessionStart hook: print context from this project's running daemon.
+
+    Prints nothing when no daemon is up or another project's answers.
+    """
+    from dot.daemon import _daemon_project_root, _same_project, read_pid_file
+
+    root = find_project_root()
+    if root is None:
+        return
+    config = ProjectConfig.load(Path(root).resolve())
+    info = read_pid_file(config)
+    if info:
+        config.api_port = info[1]
+    served = _daemon_project_root(config.api_host, config.api_port)
+    if served is None or not _same_project(served, config.project_root):
+        return
+    import httpx
+
+    try:
+        response = httpx.get(
+            f"{_api_base(config)}/context",
+            params={"query": "session start", "fmt": "claude"},
+            timeout=2.0,
+        )
+        if response.status_code == 200:
+            typer.echo(response.text)
+    except Exception:  # noqa: BLE001 -- a hook must never break the tool that calls it
+        return
+
+
 @app.command("hook-todo", hidden=True)
 def hook_todo(
     project: Path | None = typer.Option(None, "--project", help="Project root"),
