@@ -10,6 +10,7 @@ Embeddings are cached in-process by content hash and computed in batches.
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import logging
 import math
 import re
@@ -70,6 +71,14 @@ class Embedder:
     def backend(self) -> str:
         if self._backend_name is not None:
             return self._backend_name
+        if not self._model_failed:
+            # Nothing embedded yet: name the backend that the first embed will try.
+            for module, name in (
+                ("sentence_transformers", "sentence-transformers"),
+                ("fastembed", "fastembed"),
+            ):
+                if importlib.util.find_spec(module) is not None:
+                    return f"{name}/{self.model_name} (loads on first use)"
         return "feature-hashing (install dot-context[ml] for semantic embeddings)"
 
     @property
