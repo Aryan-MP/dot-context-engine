@@ -7,7 +7,7 @@ from dot.api import create_app
 @pytest.fixture
 def client(daemon):
     daemon.full_sync()
-    return TestClient(create_app(daemon))
+    return TestClient(create_app(daemon), base_url="http://127.0.0.1:7337")
 
 
 def test_status(client):

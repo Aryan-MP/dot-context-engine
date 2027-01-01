@@ -184,7 +184,7 @@ def test_capture_disabled_returns_disabled_result(claude_home, project_root):
 def test_capture_via_api_endpoint_surfaces_memory(claude_home, project_root):
     _drop_decision_transcript(claude_home, project_root)
     daemon = Daemon(_config(project_root, capture=True))
-    client = TestClient(create_app(daemon))
+    client = TestClient(create_app(daemon), base_url="http://127.0.0.1:7337")
 
     # The enabled daemon scans synchronously and returns real counts.
     scan = client.post("/conversations/scan")
