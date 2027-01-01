@@ -641,13 +641,17 @@ def plan_show(
 @app.command()
 def forget(pattern: str = typer.Argument(..., help="Regex/substring to match memories")) -> None:
     """Remove memories matching a pattern."""
+    from dot.memory.store import pattern_matcher
+
     config = _load_config()
-    rows = _memory_rows(config, limit=10_000)
+    # Archived rows too: forgetting deletes them, so the preview must show them.
+    rows = _memory_rows(config, limit=10_000, include_archived=True)
     store = None
     if rows is None:
         store = _local_daemon(config).store
-        rows = [_memory_to_row(m) for m in store.list_memories(limit=10_000)]
-    matches = [row for row in rows if pattern.lower() in row["content"].lower()]
+        rows = [_memory_to_row(m) for m in store.list_memories(limit=10_000, include_archived=True)]
+    matcher = pattern_matcher(pattern)
+    matches = [row for row in rows if matcher(row["content"])]
     if not matches:
         console.print("no matching memories")
         return

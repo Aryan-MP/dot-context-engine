@@ -730,12 +730,7 @@ class Store:
 
     def forget_pattern(self, pattern: str) -> int:
         """Delete all memories whose content matches a regex/substring pattern."""
-        try:
-            compiled = re.compile(pattern, re.IGNORECASE)
-            matcher = compiled.search
-        except re.error:
-            lowered = pattern.lower()
-            matcher = lambda text: lowered in text.lower()  # noqa: E731
+        matcher = pattern_matcher(pattern)
         removed = 0
         with self.write_lock, self.session() as session:
             records = session.scalars(select(MemoryRecord)).all()
@@ -849,6 +844,15 @@ class Store:
             "storage_bytes": storage_bytes,
             "storage_human": _human_size(storage_bytes),
         }
+
+
+def pattern_matcher(pattern: str):
+    """Case-insensitive regex search; plain substring if it isn't valid regex."""
+    try:
+        return re.compile(pattern, re.IGNORECASE).search
+    except re.error:
+        lowered = pattern.lower()
+        return lambda text: lowered in text.lower()
 
 
 def _dir_size(path) -> int:
